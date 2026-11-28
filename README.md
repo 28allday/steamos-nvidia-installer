@@ -19,12 +19,11 @@ from Valve is redistributed here.
 
 ## What you need
 
-**A Linux machine to build the USB image on** (Arch-based recommended):
+**A Linux machine to build the USB image on** (any Arch Linux or Arch-based installation — including minimal `archinstall` setups, EndeavourOS, CachyOS, Manjaro, or the Arch Live ISO):
 
 - ~20 GB free disk space
-- `losetup`, `btrfs-progs`, `rsync`, `curl`, `kmod`, `zstd`, `pacman`,
-  `python3`, `binutils` (for `readelf`)
 - root (`sudo`)
+- All required host tools (`util-linux`, `btrfs-progs`, `rsync`, `curl`, `kmod`, `zstd`, `bzip2`, `tar`, `sed`, `gawk`, `grep`, `findutils`, `python`, `binutils`, `coreutils`, `pacman`) are **checked automatically at startup** and **auto-installed via `pacman`** if any are missing (e.g., `btrfs-progs` on ext4 Arch installs). Pass `--no-auto-install` to disable automatic installation.
 
 **The target machine** (where SteamOS will be installed):
 
@@ -37,38 +36,55 @@ from Valve is redistributed here.
 
 ## Step 0 — Get this script
 
-Clone the repo:
+Everything lives in a single self-contained script (`steamos-nvidia-installer.sh`). Clone the repo:
 
 ```bash
 git clone https://github.com/28allday/steamos-nvidia-installer.git
 cd steamos-nvidia-installer
 ```
 
-Or download just the one script:
+Or download just the script directly (all features included — no companion files required):
 
 ```bash
 curl -O https://raw.githubusercontent.com/28allday/steamos-nvidia-installer/main/steamos-nvidia-installer.sh
 chmod +x steamos-nvidia-installer.sh
 ```
 
-## Step 1 — Download the official SteamOS recovery image
+See [CHANGELOG.md](CHANGELOG.md) for recent changes.
 
-Get it straight from Valve:
+## Step 1 — Run the interactive wizard (fully automated!)
 
-**https://help.steampowered.com/en/faqs/view/65B4-2AA3-5F37-4227#install**
-
-Download the recovery image and decompress it — you end up with a `.img` file:
+Just run the script with **no arguments** (or `--interactive` / `-i`):
 
 ```bash
-bunzip2 steamdeck-*.img.bz2
+sudo ./steamos-nvidia-installer.sh
 ```
 
-## Step 2 — Build the NVIDIA installer image
+The interactive wizard handles everything for you:
 
-Put the `.img` next to the script and run it (with no argument it
-auto-detects a single recovery image sitting beside it):
+1. **SteamOS Image (auto-downloaded & cached from Valve)** — queries Valve's live servers and lets you pick:
+   - The **latest official SteamOS Recovery/Repair image** *(recommended — full one-click USB SSD installer)*
+   - **SteamOS Beta / Preview raw `.img.zst` builds** directly from Valve's `/steamdeck/` index *(direct-boot/flash image)*
+   - Or any local `.img` / `.img.bz2` / `.img.zst` / `.img.zip` file or custom URL
+2. **NVIDIA Open Driver (with live recommendations)** — queries Arch Linux live and shows `latest` *(recommended)*, recent production fallback branches, `580` (pre-590, no `egl-wayland2`), `575` (Valve reference), or any custom version.
+3. **Update Mode & SteamOS Channel (including Preview / Beta / Main)** — choose self-healing updates *(recommended)* and optionally pre-configure the installed system's OS update channel to **`stable`**, **`beta`**, **`preview`**, or **`main`** (applied automatically on first boot of the installed SSD while keeping the full USB SSD installer!).
+4. **Optional build settings & direct USB flashing** — uses **8 GiB rootfs-A/B by default** (plenty of room for the full NVIDIA driver including CUDA/OpenCL/OptiX and future SteamOS updates; `--stock-rootfs` keeps 5 GiB), and optionally flashes the finished image straight onto a removable USB stick at the end (using a USB-only safety picker that hides internal drives).
+
+### Non-interactive / fully scripted automation
+
+Everything in the wizard is also available via CLI flags — no manual downloads needed:
 
 ```bash
+# Download latest stable SteamOS recovery + latest Arch NVIDIA driver (8 GiB rootfs by default):
+sudo ./steamos-nvidia-installer.sh --download latest
+
+# Download latest stable recovery + pre-configure SteamOS Preview channel:
+sudo ./steamos-nvidia-installer.sh --download stable --steamos-channel preview --driver latest
+
+# Download the newest SteamOS Beta/Preview raw .img.zst build directly:
+sudo ./steamos-nvidia-installer.sh --download beta --driver latest
+
+# Or use an already-downloaded local image (.img, .img.bz2, .img.zst, or .img.zip):
 sudo ./steamos-nvidia-installer.sh steamdeck-<version>.img
 ```
 
@@ -76,12 +92,14 @@ This copies the image (**the original is never modified**), resolves the
 NVIDIA open driver from Arch Linux (the current one, or the branch you asked
 for with `--driver`), pins it to permanent archive URLs, verifies every binary is compatible with the image's glibc, compiles
 the kernel module against the image's exact kernel in a throwaway build
-chroot, installs the driver, and adds a one-click installer to the desktop.
+chroot, installs the driver, and adds the detailed one-click SSD installer to the desktop.
 Takes roughly 10–20 minutes. The result is:
 
 ```
 steamdeck-<version>-nvidia-usbinstall.img
 ```
+
+- **NVIDIA `nvidia-powerd` Dynamic Boost** is enabled out of the box (including across self-healing OS updates) so mobile GPUs in laptops and mini PCs unlock their full power limit, paired with a desktop-safe systemd drop-in so desktop GPUs exit cleanly without putting systemd into a degraded state.
 
 ### Picking a driver branch
 
@@ -123,9 +141,14 @@ it will be erased**).
    - **Upgrade SteamOS (NVIDIA) — keeps games & data** — reinstalls only the
      OS partitions on a disk that already has SteamOS, preserving your games,
      saves and Steam login.
-3. Pick the target disk, confirm, and wait a few minutes. The machine powers
-   off when done.
-4. Remove the USB stick and boot. First boot lands in the Steam setup
+3. **Pick the target SSD with full drive details**:
+   - Internal SSDs (NVMe, then SATA) are listed first, and the live USB boot stick is automatically excluded.
+   - The selection table shows **Device**, **Drive Type** (NVMe SSD / SATA SSD / HDD / USB), **Size** in both decimal and binary units (e.g. `1 TB (931.5 GiB)`), **Model**, **Serial Number** (so identical SSD models cannot be confused), and **Detected Content / Partitions** (Windows, Linux, SteamOS, volume labels, or Empty).
+   - After selecting a drive, a **detailed verification screen** displays the full hardware path (PCIe/M.2 slot & link speed or SATA port, `/dev/disk/by-id`, firmware) and every single partition on that SSD, with a **Back — Choose Another Drive** option.
+   - In fresh-install mode, erasing a drive that already contains partitions or an OS triggers an extra final safety check.
+   - Running Valve's `repair_device.sh` directly without `STEAMOS_TARGET_DISK` also opens this SSD selector (with an automatic terminal fallback if no GUI display is available), so it never silently targets `/dev/nvme0n1`.
+4. Confirm and wait a few minutes. The machine powers off when done.
+5. Remove the USB stick and boot. First boot lands in the Steam setup
    screen, then it's a normal SteamOS machine — Game Mode, Desktop Mode,
    the lot.
 
@@ -159,24 +182,12 @@ Alternative update modes at build time:
 | `--hold-updates` | Steam always reports "up to date" — OS is frozen |
 | `--no-hold-updates` | Stock updates — **an OS update will remove the driver** |
 
-## Growing rootfs-A/B (experimental, off by default)
+## 8 GiB rootfs-A/B (enabled by default)
 
-> **Experimental.** This moves your home partition's data on disk. It is
-> checksum-verified and asks before it starts, but it has not been tested on
-> the maintainer's hardware. Back up anything you can't lose before using it.
+Valve ships rootfs-A/B at 5 GiB, which frequently hits "no space left on device" during NVIDIA driver or SteamOS updates. `steamos-nvidia-installer.sh` enables **8 GiB (8192 MiB) rootfs-A/B by default** (customizable via `--target-root-mib SIZE`, or opt out with `--stock-rootfs`):
 
-Valve ships rootfs-A/B at 5GiB, which "no space left on device"s on pretty much any real
-driver install or update. Pass `--grow-rootfs` when building the USB (or
-`--target-root-mib SIZE`, which implies it) to grow them instead:
-
-- **Fresh install** — with `--grow-rootfs`, Step 4's "Install SteamOS (NVIDIA) to Hard
-  Drive" sizes rootfs-A/B at 8GiB (or whatever `--target-root-mib` names) from the start.
-- **Repair an existing install** — booting a USB built with `--grow-rootfs` and choosing
-  "Upgrade SteamOS (NVIDIA) — keeps games & data" prompts a dialog asking whether to grow
-  rootfs-A/B in place (games, saves, and Steam login are untouched either way).
-
-Without either flag, a USB behaves exactly as it always has: Valve's stock 5GiB,
-nothing about `repair_device.sh` touched.
+- **Fresh install** — "Install SteamOS (NVIDIA) to Hard Drive" creates rootfs-A and rootfs-B at 8 GiB cleanly from the start (costs only 6 GiB total extra space; no data relocation involved), and self-healing updates automatically keep the btrfs filesystem expanded to fill all 8 GiB on every future SteamOS update.
+- **Upgrade an existing 5 GiB install** — "Upgrade SteamOS (NVIDIA) — keeps games & data" prompts a dialog asking whether to grow rootfs-A/B in place (**Grow now** vs **Skip**). Note: growing an *already existing* 5 GiB install in place moves `/home` data on disk (checksum-verified, resumable, still considered experimental — back up important data before choosing **Grow now**, or click **Skip** to keep existing sizes). On systems already installed at 8 GiB, nothing is moved.
 
 The extra room is also what makes
 [decky-nvidia-update](https://github.com/moi952/decky-nvidia-update) practical — a Decky
@@ -188,18 +199,29 @@ and switch driver versions at will, without ever touching a USB stick again.
 ## All options
 
 ```
+-i, --interactive       Launch the guided interactive setup wizard (auto-starts
+                        when run with no arguments in a terminal).
+--download [SPEC]       Auto-download & decompress a SteamOS image from Valve:
+                        latest/stable (default), beta, preview, main, a version
+                        like 3.8.14 or 3.9.7, or a direct URL.
+--download-dir DIR      Cache directory for downloaded SteamOS images.
+--steamos-channel CH    Pre-configure OS update channel on the installed SSD:
+                        stable (default), beta, preview, or main.
 --driver SPEC           Driver to install: latest (default), or a branch/version
                         prefix — 580, 580.105.08, 580.105.08-4.
 --hold-updates          Hard-hold OS updates instead of self-healing.
 --no-hold-updates       Stock update behaviour (driver lost on update!).
 --no-installer          Skip the desktop installer — just a bootable patched OS.
---trim-cuda             Drop CUDA/OpenCL/OptiX libraries (~350 MB smaller).
 --skip-sigcheck         Disable pacman signature checks in the build chroot.
+--no-auto-install       Disable automatic pacman installation of missing Arch
+                        host packages (fail immediately with manual command).
 --workdir DIR           Build cache location (~3 GB, speeds up reruns).
---grow-rootfs           Grow rootfs-A/B beyond Valve's stock 5GiB (off by
-                        default; implied by --target-root-mib).
---target-root-mib MIB   Size rootfs-A/B are grown to when --grow-rootfs is
-                        active (default 8192 = 8GiB; Valve ships 5120).
+--target-root-mib MIB   Size of rootfs-A/B in MiB (default 8192 = 8 GiB;
+                        Valve ships 5120 = 5 GiB).
+--stock-rootfs          Keep Valve's stock 5 GiB rootfs-A/B instead of 8 GiB.
+--grow-rootfs           Enlarge rootfs-A/B (default; kept for compatibility).
+--flash-usb             Offer an interactive USB-only flasher after building.
+-y, --yes               Skip interactive confirmation prompts.
 ```
 
 ## Troubleshooting
