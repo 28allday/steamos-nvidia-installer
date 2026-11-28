@@ -1237,6 +1237,25 @@ log "Enabling nvidia suspend/resume services"
 chroot "$MNT" systemctl enable nvidia-suspend nvidia-resume nvidia-hibernate 2>/dev/null \
   || warn "Could not enable nvidia power services (non-fatal)"
 
+# Dynamic Boost (PR #22 by @owenqyzhang): mobile GPUs (laptops and mini PCs
+# like ROG NUC) stay pinned at their base power limit without nvidia-powerd.
+# On desktop GPUs (no Dynamic Boost), nvidia-powerd exits immediately with
+# status 1 ("No matching GPU found"); the drop-in treats status 1 as a clean
+# exit so desktop boots stay healthy (not systemd "degraded") without harming
+# AC-only mini PCs that have no battery.
+log "Enabling nvidia-powerd (Dynamic Boost, desktop-GPU-safe)"
+mkdir -p "$MNT/etc/systemd/system/nvidia-powerd.service.d"
+cat > "$MNT/etc/systemd/system/nvidia-powerd.service.d/10-desktop-safe.conf" <<'EOF'
+# Added by steamos-nvidia-installer (integrates PR #22 with desktop-GPU safety)
+[Service]
+Type=simple
+BusName=
+SuccessExitStatus=1
+Restart=no
+EOF
+chroot "$MNT" systemctl enable nvidia-powerd 2>/dev/null \
+  || warn "Could not enable nvidia-powerd (non-fatal)"
+
 # ------------------------------------------------- OOBE steam-reset fix
 # The recovery image ships an OOBE build of steam-jupiter whose
 # /usr/bin/steam wrapper deletes ~/.steam and ~/.local/share/Steam on every
@@ -1479,6 +1498,16 @@ options nvidia-drm modeset=1 fbdev=1
 options nvidia NVreg_PreserveVideoMemoryAllocations=1
 EOF
 chroot "$NEWROOT" systemctl enable nvidia-suspend nvidia-resume nvidia-hibernate 2>/dev/null || true
+mkdir -p "$NEWROOT/etc/systemd/system/nvidia-powerd.service.d"
+cat > "$NEWROOT/etc/systemd/system/nvidia-powerd.service.d/10-desktop-safe.conf" <<'EOF'
+# Added by steamos-nvidia repatch (integrates PR #22 with desktop-GPU safety)
+[Service]
+Type=simple
+BusName=
+SuccessExitStatus=1
+Restart=no
+EOF
+chroot "$NEWROOT" systemctl enable nvidia-powerd 2>/dev/null || true
 
 CMDLINE_ADD='rd.driver.blacklist=nouveau modprobe.blacklist=nouveau nvidia-drm.modeset=1 nvidia-drm.fbdev=1'
 grep -q 'rd.driver.blacklist=nouveau' "$NEWROOT/etc/default/grub" \

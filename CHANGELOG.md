@@ -17,6 +17,9 @@ All notable changes to `steamos-nvidia-installer` are documented in this file.
   - Adds an extra **Final Safety Check** confirmation dialog in fresh-install (`all`) mode whenever the chosen drive contains existing partitions/OS data or is an external/USB drive.
   - Hooks into `repair_device.sh` when `STEAMOS_TARGET_DISK` is unset so direct invocations (e.g. via Valve's stock recovery icons or terminal) also launch the SSD selector instead of silently defaulting to `/dev/nvme0n1`.
   - Includes an interactive terminal fallback when no GUI display (`zenity`) is available.
+- **Dynamic Boost support for mobile & mini-PC GPUs (integrates [#22](https://github.com/28allday/steamos-nvidia-installer/pull/22) by @owenqyzhang):**
+  - Enables `nvidia-powerd` at initial image build time and during post-update self-healing `repatch.sh` so laptop-class GPUs (including mobile chips in AC-only mini PCs like ROG NUC) unlock full Dynamic Boost power limits.
+  - Adds `/etc/systemd/system/nvidia-powerd.service.d/10-desktop-safe.conf` (`Type=simple`, `BusName=`, `SuccessExitStatus=1`, `Restart=no`) so desktop GPUs (where `nvidia-powerd` immediately exits with status 1) stay cleanly `running` instead of marking systemd `degraded`.
 - **Optional USB-only flasher (`--flash-usb`):**
   - After building the output image, interactively lists only removable/USB drives (hiding internal drives and the host OS disk) with size, model, serial number, and current partitions, requiring exact device-name confirmation before unmounting and writing with `dd`.
 - **Early non-repair image check:**

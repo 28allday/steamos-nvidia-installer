@@ -100,6 +100,8 @@ Takes roughly 10–20 minutes. The result is:
 steamdeck-<version>-nvidia-usbinstall.img
 ```
 
+- **NVIDIA `nvidia-powerd` Dynamic Boost** is enabled out of the box (including across self-healing OS updates) so mobile GPUs in laptops and mini PCs unlock their full power limit, paired with a desktop-safe systemd drop-in so desktop GPUs exit cleanly without putting systemd into a degraded state.
+
 ### Picking a driver branch
 
 By default you get whatever `nvidia-open` current Arch ships. To pin a
