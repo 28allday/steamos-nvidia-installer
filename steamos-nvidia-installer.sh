@@ -1116,10 +1116,11 @@ if [[ $ADD_INSTALLER -eq 1 ]]; then
   cp -a "$TOOLS/repair_device.sh" "$TOOLS/repair_device.sh.stock"
   # shellcheck disable=SC2016  # literal $ wanted in the patched script
   sed -i \
-    -e 's|^DISK=/dev/nvme0n1$|DISK="${STEAMOS_TARGET_DISK:-/dev/nvme0n1}"|' \
-    -e 's|^DISK_SUFFIX=p$|DISK_SUFFIX=""; [[ "$DISK" =~ [0-9]$ ]] \&\& DISK_SUFFIX="p"|' \
+    -e 's@^DISK=/dev/nvme0n1$@if [[ -n "${STEAMOS_TARGET_DISK:-}" ]]; then DISK="$STEAMOS_TARGET_DISK"; elif [[ $# -gt 0 \&\& "${1:-}" != -* \&\& -x "$(dirname "$(readlink -f "$0")")/select_disk.sh" ]]; then DISK="$("$(dirname "$(readlink -f "$0")")/select_disk.sh" "${1:-select}")" || exit 0; else DISK="/dev/nvme0n1"; fi@' \
+    -e 's@^DISK_SUFFIX=p$@DISK_SUFFIX=""; [[ "$DISK" =~ [0-9]$ ]] \&\& DISK_SUFFIX="p"@' \
     "$TOOLS/repair_device.sh"
   grep -q 'STEAMOS_TARGET_DISK' "$TOOLS/repair_device.sh" || die "DISK patch failed"
+  grep -q 'select_disk.sh' "$TOOLS/repair_device.sh" || die "interactive disk-picker patch failed"
   # skip NVMe sanitize for non-NVMe targets (it error-traps on SATA/virtio),
   # and tolerate NVMe drives that don't implement sanitize — some (e.g. WD
   # Gen3) return "Access Denied ... (0x4286)" and would abort the whole
@@ -1150,73 +1151,667 @@ if [[ $ADD_INSTALLER -eq 1 ]]; then
   fi
   bash -n "$TOOLS/repair_device.sh" || die "patched repair_device.sh has a syntax error"
 
-  log "Installing disk-picker wrapper + desktop icons"
-  cat > "$TOOLS/install_to_hd.sh" <<'WRAPPER'
+  log "Installing detailed SSD/disk-picker + wrapper + desktop icons"
+  cat > "$TOOLS/select_disk.sh" <<'DISK_PICKER'
 #!/bin/bash
-# One-click SteamOS (NVIDIA-patched) installer/upgrader. Picks an internal
-# disk, then runs Valve's repair_device.sh which clones the running USB
-# system onto it.
-#   $1 = all    → full install: wipes the disk (default)
-#   $1 = system → upgrade: reimages the OS partitions, KEEPS games & data
-set -eu
+# Interactive target SSD / drive selector for SteamOS (NVIDIA-patched).
+# Shows detailed hardware metadata (device, media type & bus, decimal + binary
+# size, vendor/model, serial number, PCI/SATA hardware path, disk ID) and
+# inspects existing partitions / detected operating systems (Windows, Linux,
+# SteamOS, data labels) so you can identify the exact SSD with zero guesswork.
+#
+# Usage: select_disk.sh [all|system|select]
+#   all    — fresh install (wipes the chosen disk completely; extra safeguard
+#            when existing partitions/data or an external drive are detected)
+#   system — upgrade existing SteamOS install (verifies rootfs-A is present)
+#   select — generic disk selection (e.g. direct repair_device.sh invocations)
+#
+# Prints ONLY the chosen block device path (e.g. /dev/nvme1n1) to stdout.
+set -euo pipefail
+shopt -u patsub_replacement 2>/dev/null || true
 
 MODE="${1:-all}"
 case "$MODE" in
   all)
-    TITLE="Install SteamOS (NVIDIA) to Hard Drive"
-    PICK_TEXT="Select the disk to install SteamOS onto.\n\nEVERYTHING ON THE SELECTED DISK WILL BE ERASED."
+    TITLE="Select Target SSD — Install SteamOS (NVIDIA)"
+    PICK_TEXT=$'Select the SSD / drive to install SteamOS onto.\nInternal SSDs are listed first; the live USB boot drive is automatically excluded.\nSelect a drive and click OK to review its full hardware details and partitions before anything is erased.\n\nWARNING: EVERYTHING ON THE CHOSEN DRIVE WILL BE PERMANENTLY ERASED.'
     CONFIRM_LABEL="ERASE AND INSTALL"
-    CONFIRM_TEXT_TPL="About to install SteamOS (NVIDIA-patched) onto:\n\n    %s\n\nThis PERMANENTLY DESTROYS everything on that disk.\nThe install takes several minutes. The machine powers off when done:\nremove the USB stick, then boot from %s."
     ;;
-  system)
-    TITLE="Upgrade SteamOS (NVIDIA) — keeps games & data"
-    PICK_TEXT="Select the disk with the existing SteamOS installation to upgrade.\n\nThe OS partitions are reinstalled from this USB; the home partition\n(games, saves, Steam login) is NOT touched."
-    CONFIRM_LABEL="UPGRADE"
-    CONFIRM_TEXT_TPL="About to upgrade the SteamOS installation on:\n\n    %s\n\nGames and user data on that disk are preserved.\nOS customisations outside /home will be lost.\nThe machine powers off when done: remove the USB stick and boot."
+  system|reinstall)
+    MODE="system"
+    TITLE="Select Target SSD — Upgrade SteamOS (NVIDIA)"
+    PICK_TEXT=$'Select the SSD / drive containing your existing SteamOS installation.\nThe OS partitions will be reinstalled from this USB; your home partition (games, saves, Steam login) is preserved.'
+    CONFIRM_LABEL="UPGRADE STEAMOS"
     ;;
+  *)
+    MODE="select"
+    TITLE="Select Target SSD — SteamOS Repair"
+    PICK_TEXT=$'Select the target SSD / drive for SteamOS repair.\nInternal SSDs are listed first; the live USB boot drive is automatically excluded.'
+    CONFIRM_LABEL="USE THIS DRIVE"
+    ;;
+esac
+
+USE_GUI=0
+if command -v zenity >/dev/null 2>&1 && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+  USE_GUI=1
+fi
+
+escape_pango() {
+  local s="$1"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  printf '%s' "$s"
+}
+
+show_error() {
+  if (( USE_GUI )); then
+    zenity --error --no-wrap --title "$TITLE" --text "$(escape_pango "$1")" 2>/dev/null || echo "ERROR: $1" >&2
+  else
+    printf '\n[ERROR] %s\n' "$1" >&2
+  fi
+}
+
+err_exit() {
+  show_error "$1"
+  exit 1
+}
+
+# Safely parse one `lsblk -P` line into an associative array without eval.
+parse_lsblk_pairs() {
+  local line="$1"
+  local -n _out="$2"
+  _out=()
+  local key val
+  while [[ "$line" =~ ^[[:space:]]*([A-Z0-9_]+)=\"(([^\"\\]|\\.)*)\"(.*)$ ]]; do
+    key="${BASH_REMATCH[1]}"
+    val="${BASH_REMATCH[2]}"
+    line="${BASH_REMATCH[4]}"
+    if [[ "$val" == *'\'* ]]; then
+      val="$(printf '%b' "$val" | tr '\r\n\t' '   ')"
+    fi
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    _out["$key"]="$val"
+  done
+}
+
+# Format raw bytes as both decimal (matching SSD box labels: 1 TB, 500 GB)
+# and binary (matching Linux tools: 931.5 GiB, 465.8 GiB).
+format_size_both() {
+  local bytes="${1:-0}"
+  awk -v b="$bytes" 'BEGIN {
+    if (b + 0 <= 0) { print "Unknown"; exit }
+    if (b >= 1099511627776)      bin = sprintf("%.2f TiB", b / 1099511627776)
+    else if (b >= 1073741824)    bin = sprintf("%.1f GiB", b / 1073741824)
+    else                         bin = sprintf("%.0f MiB", b / 1048576)
+
+    if (b >= 1000000000000) {
+      val = b / 1000000000000
+      if (val - int(val) < 0.05 || int(val * 10 + 0.5) % 10 == 0)
+        dec = sprintf("%d TB", int(val + 0.5))
+      else
+        dec = sprintf("%.1f TB", val)
+    } else if (b >= 1000000000) {
+      dec = sprintf("%.0f GB", b / 1000000000)
+    } else {
+      dec = sprintf("%.0f MB", b / 1000000)
+    }
+    printf "%s (%s)", dec, bin
+  }'
+}
+
+# Walk up PKNAME to find the underlying physical disk of a mounted source.
+get_parent_disk() {
+  local dev="${1%%\[*}" parent
+  [[ -b "$dev" ]] || return 1
+  while parent="$(lsblk -ndo PKNAME "$dev" 2>/dev/null | head -1)" && [[ -n "$parent" ]]; do
+    dev="/dev/$parent"
+  done
+  basename "$dev"
+}
+
+# Detect the live USB boot disk so it can never be offered as a target.
+SRC_DISK=""
+for mp in / /home /efi /esp; do
+  src_part="$(findmnt -no SOURCE "$mp" 2>/dev/null | head -1 || true)"
+  if [[ -n "$src_part" ]]; then
+    SRC_DISK="$(get_parent_disk "$src_part" 2>/dev/null || true)"
+    [[ -n "$SRC_DISK" ]] && break
+  fi
+done
+
+# Per-disk metadata maps keyed by device path (e.g. /dev/nvme0n1)
+declare -A D_TYPE D_SIZE D_BYTES D_MODEL D_SERIAL D_FW D_PATH D_BYID D_LINK
+declare -A D_PTTYPE D_SUMMARY D_PARTS D_OS D_WARN D_IS_STEAMOS D_HAS_DATA D_IS_EXT D_IS_HDD D_MOUNTED
+SORTED_RECORDS=()
+
+collect_disks() {
+  SORTED_RECORDS=()
+  local line
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    local -A kv=()
+    parse_lsblk_pairs "$line" kv
+    local name="${kv[NAME]:-}"
+    local btype="${kv[TYPE]:-}"
+    [[ "$btype" == "disk" && -n "$name" ]] || continue
+    [[ "$name" == "$SRC_DISK" ]] && continue
+    [[ "$name" =~ ^(loop|zram|sr|nbd|ram|fd) ]] && continue
+
+    local dev="/dev/$name"
+    local bytes="${kv[SIZE]:-0}"
+    local size_str; size_str="$(format_size_both "$bytes")"
+    local vendor="${kv[VENDOR]:-}"
+    local model="${kv[MODEL]:-}"
+    local serial="${kv[SERIAL]:-}"
+    local tran="${kv[TRAN]:-}"
+    local rota="${kv[ROTA]:-0}"
+    local rm_flag="${kv[RM]:-0}"
+    local pttype="${kv[PTTYPE]:-}"
+    local raw_fstype="${kv[FSTYPE]:-}"
+
+    # Supplement with udevadm (read-only; fills gaps for NVMe/USB/SATA slots)
+    local udev_model="" udev_serial="" udev_path="" udev_bus="" by_id=""
+    if command -v udevadm >/dev/null 2>&1; then
+      local uline ukey uval
+      while IFS= read -r uline; do
+        ukey="${uline%%=*}"
+        uval="${uline#*=}"
+        case "$ukey" in
+          ID_MODEL)        udev_model="${uval//_/ }" ;;
+          ID_SERIAL_SHORT) udev_serial="$uval" ;;
+          ID_PATH)         udev_path="$uval" ;;
+          ID_BUS)          udev_bus="$uval" ;;
+          DEVLINKS)
+            local link
+            for link in $uval; do
+              case "$link" in
+                /dev/disk/by-id/nvme-*|/dev/disk/by-id/ata-*|/dev/disk/by-id/scsi-*|/dev/disk/by-id/usb-*)
+                  [[ "$link" != *-part* && "$link" != */nvme-eui.* ]] && { by_id="${link#/dev/disk/by-id/}"; break; }
+                  ;;
+              esac
+            done
+            ;;
+        esac
+      done < <(udevadm info --query=property --name="$dev" 2>/dev/null || true)
+    fi
+
+    [[ -n "$model" ]] || model="$udev_model"
+    [[ -n "$serial" ]] || serial="$udev_serial"
+    [[ -n "$tran" ]] || tran="$udev_bus"
+    if [[ -z "$tran" ]]; then
+      case "$name" in
+        nvme*)   tran="nvme" ;;
+        mmcblk*) tran="mmc" ;;
+        vd*)     tran="virtio" ;;
+      esac
+    fi
+    tran="${tran,,}"
+
+    # Clean Vendor + Model without duplicating generic "ATA" or repeated prefixes
+    local full_model=""
+    if [[ -n "$vendor" && "${vendor^^}" != "ATA" && "${vendor^^}" != "NVME" ]]; then
+      if [[ -n "$model" && "${model,,}" == "${vendor,,}"* ]]; then
+        full_model="$model"
+      elif [[ -n "$model" ]]; then
+        full_model="$vendor $model"
+      else
+        full_model="$vendor"
+      fi
+    else
+      full_model="${model:-Unknown Model}"
+    fi
+    [[ -n "$serial" ]] || serial="N/A"
+
+    # Firmware & PCIe link speed/width (helpful to tell M.2 slots apart)
+    local fw="" link_info=""
+    if [[ -r "/sys/block/$name/device/firmware_rev" ]]; then
+      fw="$(tr -d '\r\n' < "/sys/block/$name/device/firmware_rev" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+    elif [[ -r "/sys/block/$name/device/rev" ]]; then
+      fw="$(tr -d '\r\n' < "/sys/block/$name/device/rev" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+    fi
+    local pcie_dir=""
+    if [[ -r "/sys/block/$name/device/device/current_link_speed" ]]; then
+      pcie_dir="/sys/block/$name/device/device"
+    elif [[ -r "/sys/block/$name/device/current_link_speed" ]]; then
+      pcie_dir="/sys/block/$name/device"
+    fi
+    if [[ -n "$pcie_dir" ]]; then
+      local spd wid
+      spd="$(tr -d '\r\n' < "$pcie_dir/current_link_speed" 2>/dev/null || true)"
+      wid="$(tr -d '\r\n' < "$pcie_dir/current_link_width" 2>/dev/null || true)"
+      [[ -n "$spd" && -n "$wid" ]] && link_info="PCIe x${wid} @ ${spd}"
+    fi
+
+    # Drive type & sort priority: internal SSDs first!
+    local is_ext=0 is_hdd=0 sort_prio=3 drive_type=""
+    [[ "$tran" == "usb" || "$rm_flag" == "1" ]] && is_ext=1
+    [[ "$rota" == "1" ]] && is_hdd=1
+
+    if (( is_ext )); then
+      sort_prio=5
+      if (( is_hdd )); then
+        drive_type="USB / External HDD"
+      else
+        drive_type="USB / External SSD"
+      fi
+    elif [[ "$tran" == "nvme" ]]; then
+      sort_prio=1
+      drive_type="NVMe SSD"
+    elif (( ! is_hdd )); then
+      case "$tran" in
+        sata|ata) sort_prio=2; drive_type="SATA SSD" ;;
+        sas)      sort_prio=2; drive_type="SAS SSD" ;;
+        mmc)      sort_prio=3; drive_type="eMMC / Flash" ;;
+        virtio)   sort_prio=3; drive_type="Virtual SSD" ;;
+        *)        sort_prio=3; drive_type="SSD${tran:+ (${tran^^})}" ;;
+      esac
+    else
+      sort_prio=4
+      drive_type="HDD${tran:+ (${tran^^})}"
+    fi
+
+    # Inspect partitions on this disk (read-only metadata)
+    local part_count=0 has_steamos_root=0 has_steamos_home=0 has_efi=0
+    local has_win_msr=0 has_win_rec=0 has_ntfs=0 has_win_label=0
+    local has_linux_fs=0 has_luks=0 has_macos=0 has_mounted=0
+    local part_lines="" notable_items=()
+
+    local pline
+    while IFS= read -r pline; do
+      [[ -n "$pline" ]] || continue
+      local -A pkv=()
+      parse_lsblk_pairs "$pline" pkv
+      local pname="${pkv[NAME]:-}"
+      local ptype="${pkv[TYPE]:-}"
+      [[ "$ptype" == "disk" || -z "$pname" ]] && continue
+      (( ++part_count ))
+
+      local psize="${pkv[SIZE]:-?}"
+      local pfs="${pkv[FSTYPE]:-}"
+      local plabel="${pkv[LABEL]:-}"
+      local pplabel="${pkv[PARTLABEL]:-}"
+      local pptype="${pkv[PARTTYPE]:-}"
+      pptype="${pptype,,}"
+      local pmnt="${pkv[MOUNTPOINT]:-}"
+
+      [[ "$pplabel" == "rootfs-A" ]] && has_steamos_root=1
+      [[ "$pplabel" == "home" ]] && has_steamos_home=1
+      [[ "$pptype" == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" || "${pplabel,,}" == *"efi system"* ]] && has_efi=1
+      [[ "$pptype" == "e3c9e316-0b5c-4db8-817d-f92df00215ae" || "${pplabel,,}" == *"microsoft reserved"* ]] && has_win_msr=1
+      [[ "$pptype" == "de94bba4-06d1-4d40-a16a-bfd50179d6ac" || "${plabel,,}" == *"recovery"* ]] && has_win_rec=1
+      [[ "$pfs" == "ntfs" ]] && has_ntfs=1
+      [[ "${plabel,,}" =~ ^(windows|os|win10|win11|system\ reserved)$ ]] && has_win_label=1
+      [[ "$pfs" =~ ^(ext2|ext3|ext4|btrfs|xfs|f2fs|zfs_member|LVM2_member)$ ]] && has_linux_fs=1
+      [[ "$pfs" == "crypto_LUKS" ]] && has_luks=1
+      [[ "$pfs" =~ ^(apfs|hfsplus)$ ]] && has_macos=1
+      [[ -n "$pmnt" ]] && has_mounted=1
+
+      # Build detailed monospace partition line for confirmation card
+      local desc=""
+      [[ -n "$plabel" ]] && desc+="\"$plabel\""
+      if [[ -n "$pplabel" && "$pplabel" != "$plabel" ]]; then
+        desc+="${desc:+ }[$pplabel]"
+      fi
+      [[ -n "$pmnt" ]] && desc+="${desc:+ }(MOUNTED: $pmnt)"
+      local pfs_disp="${pfs:-unformatted}" pline_fmt=""
+      printf -v pline_fmt '  %-14s %8s  %-12s %s' "$pname" "$psize" "$pfs_disp" "$desc"
+      part_lines+="${pline_fmt}"$'\n'
+
+      # Collect notable human-readable items for the compact table summary
+      if (( ${#notable_items[@]} < 3 )) && [[ "$pptype" != "e3c9e316-0b5c-4db8-817d-f92df00215ae" ]]; then
+        local tag=""
+        if [[ -n "$plabel" ]]; then
+          tag="${pfs:-part} \"$plabel\" ($psize)"
+        elif [[ "$pptype" == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" ]]; then
+          tag="EFI ($psize)"
+        elif [[ -n "$pplabel" && "$pplabel" != "Basic data partition" ]]; then
+          tag="${pfs:-part} [$pplabel] ($psize)"
+        elif [[ -n "$pfs" ]]; then
+          tag="$pfs ($psize)"
+        fi
+        [[ -n "$tag" ]] && notable_items+=("$tag")
+      fi
+    done < <(lsblk -n -P -o NAME,TYPE,SIZE,FSTYPE,LABEL,PARTLABEL,PARTTYPE,MOUNTPOINT "$dev" 2>/dev/null || true)
+
+    local has_data=0 os_label="" summary="" warn_notes=""
+    if (( part_count > 0 )) || [[ -n "$raw_fstype" || -n "$pttype" ]]; then
+      has_data=1
+    fi
+
+    if (( has_steamos_root )); then
+      os_label="SteamOS"
+      if (( has_steamos_home )); then
+        summary="SteamOS (rootfs-A, home — ${part_count} parts)"
+      else
+        summary="SteamOS (rootfs-A — ${part_count} parts)"
+      fi
+    elif (( has_win_msr || (has_ntfs && has_efi) || (has_ntfs && has_win_rec) || (has_ntfs && has_win_label) )); then
+      os_label="Windows"
+      warn_notes="Existing Windows installation detected on this drive!"
+    elif (( has_macos )); then
+      os_label="macOS"
+      warn_notes="Existing macOS installation detected on this drive!"
+    elif (( has_luks )); then
+      os_label="Encrypted (LUKS)"
+      warn_notes="Encrypted (LUKS) partition detected on this drive!"
+    elif (( has_linux_fs && has_efi )); then
+      os_label="Linux OS"
+      warn_notes="Existing Linux OS installation detected on this drive!"
+    elif (( part_count > 0 )); then
+      os_label="Data (${part_count} $( (( part_count == 1 )) && echo part || echo parts ))"
+      warn_notes="Existing data partitions (${part_count}) detected on this drive."
+    elif [[ -n "$raw_fstype" ]]; then
+      os_label="Raw FS ($raw_fstype)"
+      warn_notes="Existing filesystem ($raw_fstype) found directly on raw disk."
+    elif [[ -n "$pttype" ]]; then
+      os_label="Empty (${pttype^^}, 0 parts)"
+    else
+      os_label="Empty / Unpartitioned"
+    fi
+
+    if [[ -z "$summary" ]]; then
+      if (( part_count == 0 )) && [[ -z "$raw_fstype" ]]; then
+        summary="$os_label"
+      else
+        local joined="" item
+        for item in "${notable_items[@]}"; do
+          joined+="${joined:+, }$item"
+        done
+        if [[ -n "$joined" ]]; then
+          if [[ "$os_label" =~ ^(Windows|macOS|Linux\ OS|Encrypted) ]]; then
+            summary="[!] ${os_label}: ${joined}"
+          else
+            summary="${os_label}: ${joined}"
+          fi
+        else
+          summary="$os_label"
+        fi
+        (( part_count > 3 )) && summary+=" (+$((part_count - 3)) more)"
+      fi
+    fi
+    (( has_mounted )) && summary+=" [MOUNTED]"
+
+    if (( is_ext )); then
+      warn_notes+="${warn_notes:+$'\n'}This appears to be a removable / USB drive (not an internal SSD)."
+    fi
+    if (( is_hdd )); then
+      warn_notes+="${warn_notes:+$'\n'}This is a spinning HDD (not an SSD) — SteamOS performance will be slower."
+    fi
+    if (( bytes > 0 && bytes < 32000000000 )); then
+      warn_notes+="${warn_notes:+$'\n'}Drive is smaller than 32 GB — SteamOS may not have enough space."
+    fi
+    if (( has_mounted )); then
+      warn_notes+="${warn_notes:+$'\n'}One or more partitions on this drive are currently mounted."
+    fi
+
+    D_TYPE["$dev"]="$drive_type"
+    D_SIZE["$dev"]="$size_str"
+    D_BYTES["$dev"]="$bytes"
+    D_MODEL["$dev"]="$full_model"
+    D_SERIAL["$dev"]="$serial"
+    D_FW["$dev"]="${fw:-N/A}"
+    D_PATH["$dev"]="${udev_path:-N/A}"
+    D_BYID["$dev"]="${by_id:-N/A}"
+    D_LINK["$dev"]="$link_info"
+    D_PTTYPE["$dev"]="${pttype:-none}"
+    D_SUMMARY["$dev"]="$summary"
+    D_PARTS["$dev"]="$part_lines"
+    D_OS["$dev"]="$os_label"
+    D_WARN["$dev"]="$warn_notes"
+    D_IS_STEAMOS["$dev"]="$has_steamos_root"
+    D_HAS_DATA["$dev"]="$has_data"
+    D_IS_EXT["$dev"]="$is_ext"
+    D_IS_HDD["$dev"]="$is_hdd"
+    D_MOUNTED["$dev"]="$has_mounted"
+
+    SORTED_RECORDS+=("${sort_prio}|${dev}")
+  done < <(lsblk -d -b -n -P -o NAME,SIZE,MODEL,VENDOR,SERIAL,TRAN,ROTA,RM,PTTYPE,FSTYPE,TYPE 2>/dev/null)
+
+  if (( ${#SORTED_RECORDS[@]} > 0 )); then
+    mapfile -t SORTED_RECORDS < <(printf '%s\n' "${SORTED_RECORDS[@]}" | sort -t'|' -k1,1n -k2,2V)
+  fi
+}
+
+build_detail_text_pango() {
+  local dev="$1"
+  local e_dev e_model e_size e_type e_serial e_fw e_path e_byid e_pt e_os e_parts
+  e_dev="$(escape_pango "$dev")"
+  e_model="$(escape_pango "${D_MODEL[$dev]}")"
+  e_size="$(escape_pango "${D_SIZE[$dev]}")"
+  e_type="$(escape_pango "${D_TYPE[$dev]}")"
+  e_serial="$(escape_pango "${D_SERIAL[$dev]}")"
+  e_fw="$(escape_pango "${D_FW[$dev]}")"
+  e_path="$(escape_pango "${D_PATH[$dev]}")"
+  [[ -n "${D_LINK[$dev]}" ]] && e_path+=" ($(escape_pango "${D_LINK[$dev]}"))"
+  e_byid="$(escape_pango "${D_BYID[$dev]}")"
+  e_pt="$(escape_pango "${D_PTTYPE[$dev]}")"
+  e_os="$(escape_pango "${D_OS[$dev]}")"
+
+  local header_line="" action_footer=""
+  case "$MODE" in
+    all)
+      header_line="<b>Verify the exact target drive before erasing:</b>"
+      action_footer=$'\n'"<b><span foreground=\"#d32f2f\">WARNING: EVERYTHING ON ${e_dev} WILL BE PERMANENTLY DESTROYED!</span></b>"$'\n'"The install takes several minutes. When done, the machine powers off:"$'\n'"remove the USB stick and boot from <b>${e_dev}</b>."
+      ;;
+    system)
+      header_line="<b>Verify the SteamOS drive to upgrade:</b>"
+      action_footer=$'\n'"Games and user data in /home on <b>${e_dev}</b> will be preserved."$'\n'"OS customisations outside /home will be overwritten."$'\n'"The machine powers off when done: remove the USB stick and boot."
+      ;;
+    *)
+      header_line="<b>Verify the selected target drive:</b>"
+      action_footer=$'\n'"Confirm to proceed with SteamOS repair on <b>${e_dev}</b>."
+      ;;
+  esac
+
+  local warn_block=""
+  if [[ -n "${D_WARN[$dev]}" ]]; then
+    warn_block=$'\n'"<b><span foreground=\"#c62828\">Notice / Warnings:</span></b>"$'\n'"$(escape_pango "${D_WARN[$dev]}")"$'\n'
+  fi
+
+  local parts_block=""
+  if [[ -n "${D_PARTS[$dev]}" ]]; then
+    e_parts="$(escape_pango "${D_PARTS[$dev]%$'\n'}")"
+    if [[ "$MODE" == "all" ]]; then
+      parts_block=$'\n\n'"<b>Current partitions on ${e_dev} (WILL BE DELETED):</b>"$'\n'"<tt>${e_parts}</tt>"$'\n'
+    else
+      parts_block=$'\n\n'"<b>Current partitions on ${e_dev}:</b>"$'\n'"<tt>${e_parts}</tt>"$'\n'
+    fi
+  else
+    parts_block=$'\n\n'"<b>Current partitions on ${e_dev}:</b>"$'\n'"<tt>  (No partitions — drive appears empty)</tt>"$'\n'
+  fi
+
+  printf '%s\n\n<tt>  Device:           %s\n  Model:            %s\n  Capacity:         %s\n  Drive Type:       %s\n  Serial Number:    %s\n  Firmware:         %s\n  Hardware Path:    %s\n  Disk ID:          %s\n  Partition Table:  %s\n  Detected Content: %s</tt>%s%s%s' \
+    "$header_line" "$e_dev" "$e_model" "$e_size" "$e_type" "$e_serial" "$e_fw" "$e_path" "$e_byid" "$e_pt" "$e_os" \
+    "$parts_block" "$warn_block" "$action_footer"
+}
+
+build_detail_text_plain() {
+  local dev="$1"
+  local path_disp="${D_PATH[$dev]}"
+  [[ -n "${D_LINK[$dev]}" ]] && path_disp+=" (${D_LINK[$dev]})"
+  printf '  Device:           %s\n' "$dev"
+  printf '  Model:            %s\n' "${D_MODEL[$dev]}"
+  printf '  Capacity:         %s\n' "${D_SIZE[$dev]}"
+  printf '  Drive Type:       %s\n' "${D_TYPE[$dev]}"
+  printf '  Serial Number:    %s\n' "${D_SERIAL[$dev]}"
+  printf '  Firmware:         %s\n' "${D_FW[$dev]}"
+  printf '  Hardware Path:    %s\n' "$path_disp"
+  printf '  Disk ID:          %s\n' "${D_BYID[$dev]}"
+  printf '  Partition Table:  %s\n' "${D_PTTYPE[$dev]}"
+  printf '  Detected Content: %s\n' "${D_OS[$dev]}"
+  printf '\n  Current partitions on %s:\n' "$dev"
+  if [[ -n "${D_PARTS[$dev]}" ]]; then
+    printf '%s' "${D_PARTS[$dev]}"
+  else
+    printf '    (No partitions — drive appears empty)\n'
+  fi
+  if [[ -n "${D_WARN[$dev]}" ]]; then
+    printf '\n  WARNINGS:\n'
+    while IFS= read -r w; do
+      printf '    ! %s\n' "$w"
+    done <<< "${D_WARN[$dev]}"
+  fi
+}
+
+collect_disks
+if (( ${#SORTED_RECORDS[@]} == 0 )); then
+  err_exit "No target SSD or hard drive found.\nThis machine appears to have no other drive besides the live USB (${SRC_DISK:+/dev/$SRC_DISK})."
+fi
+
+# ------------------------------------------------------------------ GUI flow
+if (( USE_GUI )); then
+  while true; do
+    ROWS=()
+    for rec in "${SORTED_RECORDS[@]}"; do
+      dev="${rec#*|}"
+      ROWS+=(FALSE "$dev" "${D_TYPE[$dev]}" "${D_SIZE[$dev]}" "${D_MODEL[$dev]}" "${D_SERIAL[$dev]}" "${D_SUMMARY[$dev]}")
+    done
+
+    PICK_HEADER="$PICK_TEXT"
+    [[ -n "$SRC_DISK" ]] && PICK_HEADER="${PICK_HEADER}"$'\n'"(Live USB boot disk /dev/${SRC_DISK} is hidden.)"
+
+    TARGET="$(zenity --list --radiolist \
+      --title "$TITLE" \
+      --text "$PICK_HEADER" \
+      --column "" \
+      --column "Device" \
+      --column "Drive Type" \
+      --column "Size" \
+      --column "Model" \
+      --column "Serial Number" \
+      --column "Detected Content / Partitions" \
+      --width 1120 --height 460 \
+      "${ROWS[@]}")" || exit 1
+
+    if [[ -z "$TARGET" || ! -b "$TARGET" ]]; then
+      zenity --warning --no-wrap --title "$TITLE" \
+        --text "No drive was selected. Click the radio button next to a drive first." 2>/dev/null || true
+      continue
+    fi
+
+    if [[ "$MODE" == "system" && "${D_IS_STEAMOS[$TARGET]:-0}" != "1" ]]; then
+      show_error "No existing SteamOS installation (rootfs-A) was found on:\n\n  $TARGET — ${D_MODEL[$TARGET]} (${D_SIZE[$TARGET]})\n\nPlease choose the drive that already has SteamOS installed, or use \"Install SteamOS (NVIDIA) to Hard Drive\" for a fresh install."
+      continue
+    fi
+
+    DETAIL_MARKUP="$(build_detail_text_pango "$TARGET")"
+    if ! zenity --question --no-wrap --default-cancel \
+      --title "Verify Target SSD — $TARGET" \
+      --ok-label "$CONFIRM_LABEL" \
+      --cancel-label "Back — Choose Another Drive" \
+      --text "$DETAIL_MARKUP"; then
+      continue
+    fi
+
+    # Extra safeguard in destructive mode when the disk has existing data/OS or is external
+    if [[ "$MODE" == "all" && ( "${D_HAS_DATA[$TARGET]:-0}" == "1" || "${D_IS_EXT[$TARGET]:-0}" == "1" ) ]]; then
+      e_t="$(escape_pango "$TARGET")"
+      e_m="$(escape_pango "${D_MODEL[$TARGET]}")"
+      e_s="$(escape_pango "${D_SIZE[$TARGET]}")"
+      e_sn="$(escape_pango "${D_SERIAL[$TARGET]}")"
+      e_os="$(escape_pango "${D_OS[$TARGET]}")"
+      EXTRA_WARN="<b><span foreground=\"#d32f2f\">FINAL SAFETY CHECK — EXISTING DATA WILL BE LOST</span></b>"$'\n\n'"You are about to PERMANENTLY WIPE:"$'\n\n'"<tt>  Device:  ${e_t}"$'\n'"  Model:   ${e_m}"$'\n'"  Size:    ${e_s}"$'\n'"  Serial:  ${e_sn}"$'\n'"  Content: ${e_os}</tt>"$'\n\n'"Are you 100% certain this is the exact SSD you want to erase?"
+      if ! zenity --question --no-wrap --default-cancel \
+        --title "FINAL WARNING — Wipe $TARGET?" \
+        --ok-label "YES, PERMANENTLY WIPE $TARGET" \
+        --cancel-label "Back — Choose Another Drive" \
+        --text "$EXTRA_WARN"; then
+        continue
+      fi
+    fi
+
+    printf '%s\n' "$TARGET"
+    exit 0
+  done
+fi
+
+# ----------------------------------------------------------- Terminal fallback
+# Used if DISPLAY/WAYLAND_DISPLAY or zenity is unavailable (e.g. TTY / SSH).
+TTY_IN=/dev/tty
+[[ -r "$TTY_IN" ]] || TTY_IN=/dev/stdin
+
+while true; do
+  printf '\n=== %s ===\n' "$TITLE" >&2
+  [[ -n "$SRC_DISK" ]] && printf '(Live USB boot drive /dev/%s is hidden.)\n\n' "$SRC_DISK" >&2
+  printf '%-3s %-14s %-18s %-18s %-28s %-18s %s\n' "#" "Device" "Type" "Size" "Model" "Serial" "Content" >&2
+  printf '%-3s %-14s %-18s %-18s %-28s %-18s %s\n' "---" "--------------" "------------------" "------------------" "----------------------------" "------------------" "-------------------------" >&2
+
+  DEVS=()
+  idx=0
+  for rec in "${SORTED_RECORDS[@]}"; do
+    dev="${rec#*|}"
+    DEVS+=("$dev")
+    (( ++idx ))
+    printf '%-3d %-14s %-18s %-18s %-28.28s %-18.18s %s\n' \
+      "$idx" "$dev" "${D_TYPE[$dev]}" "${D_SIZE[$dev]}" "${D_MODEL[$dev]}" "${D_SERIAL[$dev]}" "${D_SUMMARY[$dev]}" >&2
+  done
+
+  printf '\nEnter drive number (1-%d), or q to cancel: ' "${#DEVS[@]}" >&2
+  read -r choice < "$TTY_IN" || exit 1
+  [[ "$choice" == "q" || "$choice" == "Q" ]] && exit 1
+  if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#DEVS[@]} )); then
+    printf 'Invalid selection.\n' >&2
+    continue
+  fi
+
+  TARGET="${DEVS[$((choice - 1))]}"
+  if [[ "$MODE" == "system" && "${D_IS_STEAMOS[$TARGET]:-0}" != "1" ]]; then
+    printf '\n[ERROR] No existing SteamOS installation (rootfs-A) found on %s.\n' "$TARGET" >&2
+    continue
+  fi
+
+  printf '\n--- Selected Drive Details ---\n' >&2
+  build_detail_text_plain "$TARGET" >&2
+  printf '\n' >&2
+
+  if [[ "$MODE" == "all" ]]; then
+    printf 'WARNING: EVERYTHING ON %s WILL BE PERMANENTLY ERASED!\n' "$TARGET" >&2
+    printf 'Type the device name (%s) to confirm, or press Enter to go back: ' "$(basename "$TARGET")" >&2
+    read -r confirm < "$TTY_IN" || exit 1
+    [[ "$confirm" == "$(basename "$TARGET")" ]] || continue
+  else
+    printf 'Proceed on %s? [y/N]: ' "$TARGET" >&2
+    read -r confirm < "$TTY_IN" || exit 1
+    [[ "$confirm" == "y" || "$confirm" == "Y" ]] || continue
+  fi
+
+  printf '%s\n' "$TARGET"
+  exit 0
+done
+DISK_PICKER
+  chmod 755 "$TOOLS/select_disk.sh"
+
+  cat > "$TOOLS/install_to_hd.sh" <<'WRAPPER'
+#!/bin/bash
+# One-click SteamOS (NVIDIA-patched) installer/upgrader. Launches the detailed
+# SSD/disk selector, then runs Valve's repair_device.sh which clones the
+# running USB system onto the chosen drive.
+#   $1 = all    → full install: wipes the disk (default)
+#   $1 = system → upgrade: reimages the OS partitions, KEEPS games & data
+set -euo pipefail
+
+MODE="${1:-all}"
+case "$MODE" in
+  all|system) ;;
   *) echo "Usage: $0 [all|system]" >&2; exit 1 ;;
 esac
 
-err_exit() { zenity --error --no-wrap --text "$1" 2>/dev/null || echo "ERROR: $1" >&2; exit 1; }
-
-# Disk we're running from (the USB) — never offer it as a target
-SRC_PART="$(findmnt -no SOURCE /)"
-SRC_DISK="$(lsblk -no PKNAME "$SRC_PART" 2>/dev/null | head -1)"
-
-mapfile -t CANDIDATES < <(lsblk -dn -o NAME,SIZE,MODEL,TRAN,TYPE | \
-  awk -v src="$SRC_DISK" '$NF=="disk" && $1!=src && $1 !~ /^(loop|zram|sr|nbd|ram)/ {NF--; print}')
-
-[[ ${#CANDIDATES[@]} -gt 0 ]] || err_exit "No target disk found.\nThis machine appears to have no internal drive (other than this USB)."
-
-ROWS=()
-for c in "${CANDIDATES[@]}"; do
-  name="${c%% *}"; rest="${c#* }"
-  ROWS+=(FALSE "/dev/$name" "$rest")
-done
-
-TARGET=$(zenity --list --radiolist --title "$TITLE" \
-  --text "$PICK_TEXT" \
-  --column "" --column "Disk" --column "Size / Model / Bus" \
-  --width 640 --height 340 "${ROWS[@]}") || exit 0
-[[ -n "$TARGET" && -b "$TARGET" ]] || err_exit "No disk selected."
-
-# Upgrade mode only makes sense on a disk that already has the SteamOS layout
-if [[ "$MODE" == system ]]; then
-  if ! lsblk -no PARTLABEL "$TARGET" 2>/dev/null | grep -qx "rootfs-A"; then
-    err_exit "No existing SteamOS installation found on $TARGET.\nUse \"Install SteamOS (NVIDIA) to Hard Drive\" for a fresh install."
-  fi
+SELF_DIR="$(dirname "$(readlink -f "$0")")"
+TARGET="$("$SELF_DIR/select_disk.sh" "$MODE")" || exit 0
+if [[ -z "$TARGET" || ! -b "$TARGET" ]]; then
+  zenity --error --no-wrap --text "No valid disk selected." 2>/dev/null || echo "ERROR: No valid disk selected." >&2
+  exit 1
 fi
-
-# shellcheck disable=SC2059  # template contains the %s placeholders
-CONFIRM_TEXT="$(printf "$CONFIRM_TEXT_TPL" "$TARGET" "$TARGET")"
-zenity --question --no-wrap --title "Final confirmation" --ok-label "$CONFIRM_LABEL" --cancel-label "Cancel" \
-  --text "$CONFIRM_TEXT" || exit 0
 
 # POWEROFF=1: end with a shutdown prompt so the user can pull the USB
 exec sudo env STEAMOS_TARGET_DISK="$TARGET" POWEROFF=1 \
-  "$(dirname "$(readlink -f "$0")")/repair_device.sh" "$MODE"
+  "$SELF_DIR/repair_device.sh" "$MODE"
 WRAPPER
   chmod 755 "$TOOLS/install_to_hd.sh"
+  bash -n "$TOOLS/select_disk.sh" || die "select_disk.sh has a syntax error"
+  bash -n "$TOOLS/install_to_hd.sh" || die "install_to_hd.sh has a syntax error"
 
   cat > "$DESKTOP/Install SteamOS NVIDIA.desktop" <<'ICON'
 [Desktop Entry]
@@ -1246,7 +1841,7 @@ StartupNotify=true
 ICON
   chmod 755 "$DESKTOP/Upgrade SteamOS NVIDIA.desktop"
 
-  chown -R 1000:1000 "$TOOLS/install_to_hd.sh" "$TOOLS/repair_device.sh" \
+  chown -R 1000:1000 "$TOOLS/select_disk.sh" "$TOOLS/install_to_hd.sh" "$TOOLS/repair_device.sh" \
     "$TOOLS/repair_device.sh.stock" "$DESKTOP/Install SteamOS NVIDIA.desktop" \
     "$DESKTOP/Upgrade SteamOS NVIDIA.desktop"
 

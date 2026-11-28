@@ -37,17 +37,17 @@ from Valve is redistributed here.
 
 ## Step 0 — Get this script
 
-Clone the repo:
+Clone this fork (based on [28allday/steamos-nvidia-installer](https://github.com/28allday/steamos-nvidia-installer), enhanced with a detailed, confusion-proof SSD selector):
 
 ```bash
-git clone https://github.com/28allday/steamos-nvidia-installer.git
+git clone https://github.com/Miustone/steamos-nvidia-installer.git
 cd steamos-nvidia-installer
 ```
 
 Or download just the one script:
 
 ```bash
-curl -O https://raw.githubusercontent.com/28allday/steamos-nvidia-installer/main/steamos-nvidia-installer.sh
+curl -O https://raw.githubusercontent.com/Miustone/steamos-nvidia-installer/main/steamos-nvidia-installer.sh
 chmod +x steamos-nvidia-installer.sh
 ```
 
@@ -123,9 +123,14 @@ it will be erased**).
    - **Upgrade SteamOS (NVIDIA) — keeps games & data** — reinstalls only the
      OS partitions on a disk that already has SteamOS, preserving your games,
      saves and Steam login.
-3. Pick the target disk, confirm, and wait a few minutes. The machine powers
-   off when done.
-4. Remove the USB stick and boot. First boot lands in the Steam setup
+3. **Pick the target SSD with full drive details**:
+   - Internal SSDs (NVMe, then SATA) are listed first, and the live USB boot stick is automatically excluded.
+   - The selection table shows **Device**, **Drive Type** (NVMe SSD / SATA SSD / HDD / USB), **Size** in both decimal and binary units (e.g. `1 TB (931.5 GiB)`), **Model**, **Serial Number** (so identical SSD models cannot be confused), and **Detected Content / Partitions** (Windows, Linux, SteamOS, volume labels, or Empty).
+   - After selecting a drive, a **detailed verification screen** displays the full hardware path (PCIe/M.2 slot & link speed or SATA port, `/dev/disk/by-id`, firmware) and every single partition on that SSD, with a **Back — Choose Another Drive** option.
+   - In fresh-install mode, erasing a drive that already contains partitions or an OS triggers an extra final safety check.
+   - Running Valve's `repair_device.sh` directly without `STEAMOS_TARGET_DISK` also opens this SSD selector (with an automatic terminal fallback if no GUI display is available), so it never silently targets `/dev/nvme0n1`.
+4. Confirm and wait a few minutes. The machine powers off when done.
+5. Remove the USB stick and boot. First boot lands in the Steam setup
    screen, then it's a normal SteamOS machine — Game Mode, Desktop Mode,
    the lot.
 
