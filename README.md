@@ -1,4 +1,4 @@
-# steamos-nvidia-installe
+# steamos-nvidia-installer
 
 **Install real SteamOS on any PC with an NVIDIA RTX graphics card.**
 
@@ -12,19 +12,18 @@ updates, so updating from inside Steam keeps working afterwards.
 Everything is built from the official image on your own machine. Nothing
 from Valve is redistributed here.
 
-> Independent hobby project — **not affiliated with or endorsed by Valve o
+> Independent hobby project — **not affiliated with or endorsed by Valve or
 > NVIDIA.** See [LICENSE](LICENSE).
 
 ---
 
 ## What you need
 
-**A Linux machine to build the USB image on** (Arch-based recommended):
+**A Linux machine to build the USB image on** (any Arch Linux or Arch-based installation — including minimal `archinstall` setups, EndeavourOS, CachyOS, Manjaro, or the Arch Live ISO):
 
 - ~20 GB free disk space
-- `losetup`, `btrfs-progs`, `rsync`, `curl`, `kmod`, `zstd`, `pacman`,
-  `python3`, `binutils` (for `readelf`)
 - root (`sudo`)
+- All required host tools (`util-linux`, `btrfs-progs`, `rsync`, `curl`, `kmod`, `zstd`, `bzip2`, `tar`, `sed`, `gawk`, `grep`, `findutils`, `python`, `binutils`, `coreutils`, `pacman`) are **checked automatically at startup** and **auto-installed via `pacman`** if any are missing (e.g., `btrfs-progs` on ext4 Arch installs). Pass `--no-auto-install` to disable automatic installation.
 
 **The target machine** (where SteamOS will be installed):
 
@@ -41,7 +40,7 @@ Everything lives in a single self-contained script (`steamos-nvidia-installer.sh
 
 ```bash
 git clone https://github.com/28allday/steamos-nvidia-installer.git
-cd steamos-nvidia-installe
+cd steamos-nvidia-installer
 ```
 
 Or download just the script directly (all features included — no companion files required):
@@ -165,14 +164,14 @@ the update is cancelled and the machine keeps booting the current working
 system — it fails safe.
 
 As a second safety net, a small service checks at every shutdown: if the
-next boot would switch to an OS version that doesn't have the drive
+next boot would switch to an OS version that doesn't have the driver
 (an update that went around the rebuild, say), it cancels the switch and
 the machine boots the current working system again.
 
 To move to a **different driver** later, rebuild the USB image (each run
 re-resolves the driver — latest by default, or whatever `--driver` names)
 and reinstall using the **Upgrade** icon. The installed system stays on the
-driver it was built with until you do; updates never drift it to anothe
+driver it was built with until you do; updates never drift it to another
 version.
 
 Alternative update modes at build time:
@@ -214,6 +213,8 @@ and switch driver versions at will, without ever touching a USB stick again.
 --no-hold-updates       Stock update behaviour (driver lost on update!).
 --no-installer          Skip the desktop installer — just a bootable patched OS.
 --skip-sigcheck         Disable pacman signature checks in the build chroot.
+--no-auto-install       Disable automatic pacman installation of missing Arch
+                        host packages (fail immediately with manual command).
 --workdir DIR           Build cache location (~3 GB, speeds up reruns).
 --target-root-mib MIB   Size of rootfs-A/B in MiB (default 8192 = 8 GiB;
                         Valve ships 5120 = 5 GiB).
@@ -247,7 +248,7 @@ the USB with the current script and reinstall with the **Upgrade** icon
 (keeps your games); updates from Steam are covered again from then on.
 
 **pacman signature errors during the build** — rerun with
-`--skip-sigcheck` (packages come from Valve's and Arch's own servers ove
+`--skip-sigcheck` (packages come from Valve's and Arch's own servers over
 HTTPS).
 
 **Hybrid graphics laptops (iGPU + RTX)** — desktops with only an RTX card
@@ -284,7 +285,7 @@ the [full write-up and persistent fix](docs/mangohud-32bit-crash-fix.md).
 
 ## Security note
 
-The installed system ships a passwordless-sudo drop-in for the `deck` use
+The installed system ships a passwordless-sudo drop-in for the `deck` user
 (the desktop installer needs it). Once you've set a password
 (`passwd` in Desktop Mode), remove it:
 
@@ -292,7 +293,7 @@ The installed system ships a passwordless-sudo drop-in for the `deck` use
 sudo rm /etc/sudoers.d/zz-deck-nopasswd
 ```
 
-## Disclaime
+## Disclaimer
 
 Not affiliated with, authorised by, or endorsed by Valve or NVIDIA. SteamOS
 is Valve's; the NVIDIA driver is NVIDIA's. This is an independent hobby

@@ -9,7 +9,7 @@
 # permanent archive.archlinux.org URLs, and the on-device self-heal repatch
 # reuses those exact packages, so the installed system stays on one known
 # driver even across OS updates. Safety: NVIDIA's userspace
-# blobs target ancient glibc, and the Arch-compiled helpers the newe
+# blobs target ancient glibc, and the Arch-compiled helpers the newer
 # drivers need (egl-wayland2) are small — but the build still extracts every
 # downloaded package and verifies no binary needs a newer glibc than the
 # image ships (frozen SteamOS 3.8 = glibc 2.41; current Arch = 2.43, so
@@ -25,7 +25,7 @@
 # What it does, in one pass over one copy:
 #   1. Builds nvidia-open (DKMS) against the image's exact neptune kernel in
 #      a throwaway overlayfs chroot, using Valve's frozen Arch mirror — the
-#      toolchain/headers never enter the image. Copies only the drive
+#      toolchain/headers never enter the image. Copies only the driver
 #      payload (modules, nvidia-utils, lib32, egl-*, GSP firmware) into the
 #      rootfs and registers it in the pacman db.
 #   2. Blacklists nouveau + enables nvidia-drm KMS via modprobe.d AND the
@@ -71,7 +71,7 @@
 #                      Applied once on first boot of the installed SSD (keeps
 #                      the full USB SSD installer + self-healing NVIDIA updates).
 #   --driver SPEC      Which NVIDIA driver to install. "latest" (default) =
-#                      whatever current Arch ships. Otherwise a branch o
+#                      whatever current Arch ships. Otherwise a branch or
 #                      version prefix — 580, 580.105.08, 580.105.08-4 — and
 #                      the newest matching build is taken from the Arch
 #                      archive. SteamOS itself ships 575.x; nvidia-open
@@ -82,6 +82,8 @@
 #                      unpatched system (A/B fallback saves you, driver lost).
 #   --no-installer     Skip step 4 (produce a plain bootable patched OS).
 #   --skip-sigcheck    Disable pacman signature checks in the build chroot.
+#   --no-auto-install  Do not auto-install missing Arch host packages via pacman
+#                      (fail immediately and print the pacman command instead).
 #   --workdir DIR      Build dir (~3 GB; default: alongside the output).
 #                      Kept between runs — caches the driver build.
 #   --target-root-mib MIB
@@ -91,14 +93,16 @@
 #                      on existing 5 GiB installs, upgrade mode prompts before
 #                      growing in place.
 #   --stock-rootfs     Keep Valve's stock 5 GiB rootfs-A/B instead of 8 GiB.
-#   --grow-rootfs      Enable enlarged rootfs-A/B (now the default; kept fo
+#   --grow-rootfs      Enable enlarged rootfs-A/B (now the default; kept for
 #                      compatibility).
 #   --flash-usb        After building, interactively pick a removable USB stick
 #                      (never internal drives) and flash the image directly.
 #   -y, --yes          Skip interactive confirmation prompts.
 #
-# Host needs: Arch-ish Linux, losetup, btrfs-progs, rsync, curl, kmod, zstd,
-# python3, readelf (binutils).
+# Host needs: Arch Linux / Arch-based host (pacman). All required host tools
+# (util-linux, btrfs-progs, rsync, curl, kmod, zstd, bzip2, tar, sed, gawk,
+# grep, findutils, python, binutils, coreutils) are checked upfront and
+# auto-installed via pacman if missing (pass --no-auto-install to disable).
 # Notes: nvidia-open = RTX 20xx+ (Turing) only. Target machines need UEFI +
 # Secure Boot off. First boot of an installed system lands in the gamescope
 # Steam setup; if it black-screens: Ctrl+Alt+F3 → steamos-session-select plasma.
@@ -119,6 +123,7 @@ ORIG_ARGC=$#
 UPDATE_MODE=selfheal   # selfheal | hold | stock
 ADD_INSTALLER=1
 SKIP_SIG=0
+AUTO_INSTALL_TOOLS=1
 DRIVER_SPEC=latest     # latest | <branch or version prefix, e.g. 580>
 WORKDIR=""
 IMG=""
@@ -149,6 +154,7 @@ while [[ $# -gt 0 ]]; do
     --no-hold-updates) UPDATE_MODE=stock ;;
     --no-installer)    ADD_INSTALLER=0 ;;
     --skip-sigcheck)   SKIP_SIG=1 ;;
+    --no-auto-install) AUTO_INSTALL_TOOLS=0 ;;
     --workdir)         WORKDIR="${2:?--workdir needs an argument}"; shift ;;
     --grow-rootfs)     GROW_ROOTFS=1 ;;
     --stock-rootfs)    GROW_ROOTFS=0; TARGET_ROOT_MIB=5120 ;;
@@ -778,10 +784,124 @@ run_interactive_wizard() {
   esac
 }
 
-# Validate required download/wizard tools early if needed
-for tool in curl python3 zstd; do
-  command -v "$tool" >/dev/null || die "Missing host tool: $tool"
-done
+# -------------------------------------------- host tool check & Arch auto-install
+# Verify every host binary needed across the wizard, downloads, extraction,
+# loop/btrfs/overlay mounting, glibc scan, chroot build, and USB flashing.
+# On Arch Linux / Arch-based systems (pacman available), missing packages are
+# installed automatically unless --no-auto-install was passed.
+ensure_host_tools() {
+  # Format: "command:arch_package"
+  local -a required_tools=(
+    "pacman:pacman"
+    "losetup:util-linux"
+    "blkid:util-linux"
+    "lsblk:util-linux"
+    "findmnt:util-linux"
+    "mount:util-linux"
+    "umount:util-linux"
+    "mountpoint:util-linux"
+    "btrfs:btrfs-progs"
+    "rsync:rsync"
+    "curl:curl"
+    "depmod:kmod"
+    "modprobe:kmod"
+    "zstd:zstd"
+    "bzip2:bzip2"
+    "tar:tar"
+    "sed:sed"
+    "awk:gawk"
+    "grep:grep"
+    "find:findutils"
+    "python3:python"
+    "readelf:binutils"
+    "chroot:coreutils"
+  )
+
+  local -a missing_cmds=() missing_pkgs=()
+  local -A seen_pkgs=()
+  local entry cmd pkg
+  for entry in "${required_tools[@]}"; do
+    cmd="${entry%%:*}"
+    pkg="${entry#*:}"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      missing_cmds+=("$cmd")
+      if [[ -z "${seen_pkgs[$pkg]:-}" ]]; then
+        seen_pkgs["$pkg"]=1
+        missing_pkgs+=("$pkg")
+      fi
+    fi
+  done
+
+  if (( ${#missing_cmds[@]} > 0 )); then
+    warn "Missing required host tool(s): ${missing_cmds[*]}"
+
+    if ! command -v pacman >/dev/null 2>&1; then
+      die "Missing host tool(s): ${missing_cmds[*]}. This script requires Arch Linux (or an Arch-based distro with pacman). Needed packages: ${missing_pkgs[*]}"
+    fi
+
+    if (( ! AUTO_INSTALL_TOOLS )); then
+      die "Missing host tool(s): ${missing_cmds[*]}. Auto-install disabled (--no-auto-install); install manually with: sudo pacman -S --needed ${missing_pkgs[*]}"
+    fi
+
+    if [[ ! -w /usr ]]; then
+      warn "/usr is not writable (read-only rootfs, e.g. SteamOS with steamos-readonly enabled?)."
+    fi
+
+    log "Auto-installing missing Arch host package(s): ${missing_pkgs[*]}"
+    local install_ok=0
+    if compgen -G "/var/lib/pacman/sync/*.db" >/dev/null; then
+      if pacman -S --needed --noconfirm "${missing_pkgs[@]}"; then
+        install_ok=1
+      else
+        warn "pacman -S failed (local package database may be stale) — refreshing sync databases and retrying..."
+        pacman -Sy --needed --noconfirm "${missing_pkgs[@]}" && install_ok=1 || true
+      fi
+    else
+      log "Local pacman sync database not initialized — running pacman -Sy..."
+      pacman -Sy --needed --noconfirm "${missing_pkgs[@]}" && install_ok=1 || true
+    fi
+
+    if (( ! install_ok )); then
+      if command -v steamos-readonly >/dev/null 2>&1; then
+        warn "Running on SteamOS? Try 'sudo steamos-readonly disable' before rerunning."
+      fi
+      die "Failed to auto-install required Arch host package(s): ${missing_pkgs[*]}. Install them manually with: sudo pacman -Syu --needed ${missing_pkgs[*]}"
+    fi
+
+    hash -r
+    local -a still_missing=()
+    for entry in "${required_tools[@]}"; do
+      cmd="${entry%%:*}"
+      command -v "$cmd" >/dev/null 2>&1 || still_missing+=("$cmd")
+    done
+    if (( ${#still_missing[@]} > 0 )); then
+      die "Host tool(s) still missing after pacman install: ${still_missing[*]}"
+    fi
+    log "All required host tools are now installed and ready."
+  fi
+
+  # Best-effort load required kernel modules (minimal Arch installs may not
+  # have loop, btrfs, or overlay loaded yet).
+  [[ -e /dev/loop-control ]] || modprobe loop 2>/dev/null || true
+  grep -qw btrfs /proc/filesystems 2>/dev/null || modprobe btrfs 2>/dev/null || true
+  grep -qw overlay /proc/filesystems 2>/dev/null || modprobe overlay 2>/dev/null || true
+
+  local -a missing_mods=()
+  [[ -e /dev/loop-control ]] || missing_mods+=(loop)
+  grep -qw btrfs /proc/filesystems 2>/dev/null || missing_mods+=(btrfs)
+  grep -qw overlay /proc/filesystems 2>/dev/null || missing_mods+=(overlay)
+  if (( ${#missing_mods[@]} > 0 )); then
+    if [[ -d /usr/lib/modules && ! -d "/usr/lib/modules/$(uname -r)" ]]; then
+      die "Required kernel module(s) unavailable (${missing_mods[*]}): your running kernel ($(uname -r)) was upgraded by pacman without a reboot. Reboot into the new kernel and rerun."
+    else
+      warn "Host kernel did not report support for: ${missing_mods[*]} (continuing — mounting the SteamOS image may fail if unsupported)."
+    fi
+  fi
+}
+
+# Check (and on Arch, auto-install) all required host tools upfront before
+# starting the wizard or downloading multi-GB images.
+ensure_host_tools
 
 if (( INTERACTIVE )); then
   run_interactive_wizard
@@ -811,9 +931,6 @@ if [[ -z "$IMG" ]]; then
 fi
 [[ -f "$IMG" ]] || die "Image not found: $IMG"
 IMG="$(extract_image_if_needed "$IMG")"
-for tool in losetup blkid btrfs rsync curl depmod sed awk tar zstd pacman python3 readelf; do
-  command -v "$tool" >/dev/null || die "Missing host tool: $tool"
-done
 
 IMG="$(realpath "$IMG")"
 OUT="${IMG%.img}-nvidia-usbinstall.img"
@@ -867,9 +984,11 @@ for m in "$MERGED" "$EFIMNT" "$HOMEMNT" "$MNT"; do
 done
 
 # keep udisks/desktop automounters away from loop partitions during the run
-mkdir -p /run/udev/rules.d
-echo 'SUBSYSTEM=="block", KERNEL=="loop*", ENV{UDISKS_IGNORE}="1"' > "$UDEV_RULE"
-udevadm control --reload
+if command -v udevadm >/dev/null 2>&1; then
+  mkdir -p /run/udev/rules.d
+  echo 'SUBSYSTEM=="block", KERNEL=="loop*", ENV{UDISKS_IGNORE}="1"' > "$UDEV_RULE"
+  udevadm control --reload 2>/dev/null || true
+fi
 
 # ------------------------------------------------------------- copy image
 log "Copying image → $OUT (~8 GB)"
@@ -1165,7 +1284,7 @@ log "Built nvidia-open $NVIDIA_VER for $KVER"
 # Taken from the image's OWN frozen mirror (multilib-3.8.1x carries 1.10.0-1,
 # matching the 64-bit libxkbcommon already installed), so no current-Arch
 # library enters the image. Sits outside the resume branch above so a warm
-# --workdir predating this still picks it up; --needed makes it a no-op afte
+# --workdir predating this still picks it up; --needed makes it a no-op after
 # that. Joins the payload automatically via the pacman -Qq diff below.
 log "Installing lib32-libxkbcommon (missing dep of SteamOS's lib32-mangohud)"
 in_chroot "pacman --config $PACCONF -Sy" || warn "pacman -Sy failed — trying the cached db"
@@ -1173,7 +1292,7 @@ in_chroot "pacman --config $PACCONF -S $PACOPTS lib32-libxkbcommon" \
   || die "could not install lib32-libxkbcommon from the image's frozen mirror"
 
 # "Before" = the pristine image's own pacman db (read directly, host-side) —
-# NOT the chroot's, whose db carries installs cached in the overlay uppe
+# NOT the chroot's, whose db carries installs cached in the overlay upper
 # layer from previous runs and would make the diff come out empty.
 pacman -Qq --dbpath "$MNT/usr/lib/holo/pacmandb" | LC_ALL=C sort > "$WORKDIR/pkgs-before.txt"
 in_chroot "pacman -Qq" | LC_ALL=C sort > "$WORKDIR/pkgs-after.txt"
@@ -1226,7 +1345,7 @@ chroot "$MNT" ldconfig
 
 log "Writing modprobe config (blacklist nouveau, enable nvidia KMS)"
 cat > "$MNT/etc/modprobe.d/99-nvidia-patch.conf" <<'EOF'
-# Added by steamos-nvidia-installe
+# Added by steamos-nvidia-installer
 blacklist nouveau
 options nouveau modeset=0
 options nvidia-drm modeset=1 fbdev=1
@@ -1315,7 +1434,7 @@ if [[ $UPDATE_MODE == selfheal ]]; then
   # the slot's frozen repo, which is what the valve-driver variant does)
   cat > "$MNT/usr/lib/steamos-nvidia/driver.conf" <<EOF
 # Written by steamos-nvidia-installer at image build time.
-# repatch.sh installs the driver from these pinned URLs; to move to a newe
+# repatch.sh installs the driver from these pinned URLs; to move to a newer
 # driver later, rebuild the USB image with the latest script and reinstall
 # (or update this file by hand with matching-version package URLs).
 DRIVER_SPEC="$DRIVER_SPEC"
@@ -1327,7 +1446,7 @@ EOF
   # ---- on-device re-patch tool: rebuilds the driver inside the OTHER slot
   cat > "$MNT/usr/lib/steamos-nvidia/repatch.sh" <<'REPATCH'
 #!/bin/bash
-# steamos-nvidia repatch — rebuild + install the NVIDIA driver into anothe
+# steamos-nvidia repatch — rebuild + install the NVIDIA driver into another
 # partition set (normally "other", right after an OS update staged there).
 # Run as root. Idempotent: exits 0 immediately if the slot already has the
 # driver for its kernel. Logs to stdout (the update wrapper redirects).
@@ -1376,7 +1495,7 @@ fi
 
 # Valve's own updater re-images whichever partition set it lands on from
 # its own payload, which resets THAT slot's btrfs filesystem back to its
-# original ~5GiB size even when the underlying GPT partition is bigge
+# original ~5GiB size even when the underlying GPT partition is bigger
 # (grown by this installer's --target-root-mib, or by a USB repair).
 # Fixing it up here means every future OS update self-heals the size on
 # its own -- no separate Decky plugin required just to keep it correct.
@@ -1771,7 +1890,7 @@ chmod 755 "$ROOT$LIB/guard.sh"
 UNIT=steamos-nvidia-guard.service
 cat > "$ROOT/usr/lib/systemd/system/$UNIT" <<'EOF'
 [Unit]
-Description=steamos-nvidia: never boot an OS image without the NVIDIA drive
+Description=steamos-nvidia: never boot an OS image without the NVIDIA driver
 After=local-fs.target
 
 [Service]
@@ -1807,7 +1926,7 @@ if [[ -f "$MNT/etc/default/grub" ]]; then
   sed -i -E "s#^(GRUB_CMDLINE_LINUX_DEFAULT=\")#\1$CMDLINE_ADD #" "$MNT/etc/default/grub"
 fi
 
-# -------------------------------------------------- one-click installe
+# -------------------------------------------------- one-click installer
 if [[ $ADD_INSTALLER -eq 1 ]]; then
   TOOLS="$HOMEMNT/deck/tools"
   DESKTOP="$HOMEMNT/deck/Desktop"
@@ -1882,7 +2001,7 @@ if [[ $ADD_INSTALLER -eq 1 ]]; then
 #      minimum size so real files can't be truncated)
 #   4. physically copy the shrunk range forward by the exact shift amount,
 #      in chunks equal to that shift, HIGH-TO-LOW — the only order that's
-#      memmove-safe on overlapping ranges without needing anything fancie
+#      memmove-safe on overlapping ranges without needing anything fancier
 #      than dd
 #   5. checksum every chunk immediately before/after moving it — abort
 #      before ever touching the partition table on any mismatch
@@ -1964,7 +2083,7 @@ _assert_relocation_layout()
 
 _resume_state_file()
 {
-  local self_di
+  local self_dir
   self_dir="$(dirname "$(readlink -f "$0")")"
   echo "$self_dir/.grow_rootfs.resume"
 }
@@ -2026,7 +2145,7 @@ maybe_grow_rootfs()
 
   cur_root_mib=$(( $(blockdev --getsize64 "$root_a") / 1048576 ))
   if (( cur_root_mib >= target_mib )); then
-    _resume_state_clea
+    _resume_state_clear
     return 0
   fi
   delta_mib=$(( target_mib - cur_root_mib ))
@@ -2151,7 +2270,7 @@ maybe_grow_rootfs()
   (( new_home_start_mib == home_start_mib + shift_mib )) \
     || die "Home now starts at ${new_home_start_mib}MiB, expected $(( home_start_mib + shift_mib ))MiB -- the rewritten table does not match where the relocated data actually is; system is in an inconsistent state, do not proceed, seek manual recovery"
 
-  _resume_state_clea
+  _resume_state_clear
 
   estat "Final verification of home through the updated partition table"
   cmd e2fsck -f -y "$home_dev" || die "home failed final verification after the partition table update -- system is in an inconsistent state, do not proceed, seek manual recovery"
@@ -2997,7 +3116,7 @@ flash_output_to_usb() {
   host_src="${host_src%%\[*}"
   host_disk=""
   if [[ -b "$host_src" ]]; then
-    local cur="$host_src" pa
+    local cur="$host_src" par
     while par="$(lsblk -ndo PKNAME "$cur" 2>/dev/null | head -1)" && [[ -n "$par" ]]; do
       cur="/dev/$par"
     done

@@ -5,6 +5,11 @@ All notable changes to `steamos-nvidia-installer` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Upfront host dependency checker & Arch Linux auto-installer (`ensure_host_tools`):**
+  - Verifies all required host tools upfront (before starting the interactive wizard or downloading multi-GB SteamOS images) instead of failing mid-run after extraction: `pacman`, `util-linux` (`losetup`, `blkid`, `lsblk`, `findmnt`, `mount`, `umount`, `mountpoint`), `btrfs-progs` (`btrfs`), `rsync`, `curl`, `kmod` (`depmod`, `modprobe`), `zstd`, `bzip2`, `tar`, `sed`, `gawk` (`awk`), `grep`, `findutils` (`find`), `python` (`python3`), `binutils` (`readelf`), and `coreutils` (`chroot`).
+  - Automatically installs missing packages via `pacman` on any Arch Linux / Arch-based host (handling both synced systems, stale sync databases, and fresh Arch Live ISOs where `/var/lib/pacman/sync` is not yet initialized), then re-verifies every required binary.
+  - Added `--no-auto-install` to opt out of automatic package installation and print the exact manual `pacman` command instead.
+  - Proactively loads and checks required kernel modules (`loop`, `btrfs`, `overlay`) with a clear diagnostic if an Arch kernel upgrade requires a reboot before modules can load.
 - **Interactive setup wizard (`-i` / `--interactive`, auto-starts with no arguments on a TTY):**
   - Live discovery and automatic resumable download/decompression (`.img.bz2`, `.img.zst`, `.img.zip`) of official SteamOS Recovery/Repair images from `steamdeck-images.steamos.cloud/recovery/` (with the latest OOBE recovery image highlighted as recommended) as well as recent SteamOS Beta/Preview raw `.img.zst` builds from `steamdeck-images.steamos.cloud/steamdeck/`.
   - Live Arch Linux & Arch Archive lookup of `nvidia-open` driver branches (`latest`, previous production fallback branches, `580`, `575`, or custom version prefix) with clear recommendations.
@@ -29,6 +34,10 @@ All notable changes to `steamos-nvidia-installer` are documented in this file.
 - **Single self-contained script:** Consolidated `patch_grow_rootfs.sh` and `grow_rootfs.fn.sh` directly into `steamos-nvidia-installer.sh` so single-file `curl` downloads include 100% of features (including both fresh-install and in-place upgrade rootfs resizing) with no missing companion-file warnings.
 - **8 GiB `rootfs-A/B` enabled by default:** Sets `GROW_ROOTFS=1` and `TARGET_ROOT_MIB=8192` out of the box so fresh NVIDIA SteamOS installations avoid running out of space during driver and OS updates (added `--stock-rootfs` to opt back into Valve's stock 5 GiB layout).
 - **Updated `README.md`** to document the single-script setup, interactive wizard, automatic SteamOS/Preview downloads, detailed SSD picker, 8 GiB default rootfs, and USB flasher.
+
+### Fixed
+- Guarded host `udevadm control --reload` so minimal Arch installations or chroot/container environments without a running `systemd-udevd` do not abort the build.
+- Restored truncated trailing `r` characters in embedded `grow_rootfs` (`_resume_state_clear`, `self_dir`), `flash_output_to_usb` (`par`), comments, and `README.md`.
 
 ### Removed
 - Removed `patch_grow_rootfs.sh` and `grow_rootfs.fn.sh` (merged into `steamos-nvidia-installer.sh`).
