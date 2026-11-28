@@ -81,23 +81,18 @@
 #   --no-hold-updates  Stock update behaviour — DANGER: an OS update boots an
 #                      unpatched system (A/B fallback saves you, driver lost).
 #   --no-installer     Skip step 4 (produce a plain bootable patched OS).
-#   --trim-cuda        Drop CUDA/OpenCL/NVVM/OptiX libs (~350 MB smaller).
 #   --skip-sigcheck    Disable pacman signature checks in the build chroot.
 #   --workdir DIR      Build dir (~3 GB; default: alongside the output).
 #                      Kept between runs — caches the driver build.
-#   --grow-rootfs      EXPERIMENTAL, not maintainer-tested: moves home's data.
-#                      Enlarge rootfs-A/B beyond Valve's stock 5GiB (off by
-#                      default: a USB built without this flag behaves
-#                      exactly like one built without this feature at all —
-#                      PART_SIZE_ROOT stays 5120 and repair_device.sh's
-#                      imageroot() is not touched). Implied by
-#                      --target-root-mib.
 #   --target-root-mib MIB
-#                      Size (MiB) rootfs-A/B are grown to when --grow-rootfs
-#                      (implied by this flag) is active. Default 8192
-#                      (8GiB); Valve ships 5120. Applies to both a fresh
-#                      "all" install and an existing install's "system"
-#                      repair-time grow.
+#                      Size (MiB) of each rootfs-A/B partition (default: 8192 =
+#                      8 GiB; Valve's stock size is 5120 = 5 GiB). On fresh
+#                      installs the partitions are created at this size directly;
+#                      on existing 5 GiB installs, upgrade mode prompts before
+#                      growing in place.
+#   --stock-rootfs     Keep Valve's stock 5 GiB rootfs-A/B instead of 8 GiB.
+#   --grow-rootfs      Enable enlarged rootfs-A/B (now the default; kept for
+#                      compatibility).
 #   --flash-usb        After building, interactively pick a removable USB stick
 #                      (never internal drives) and flash the image directly.
 #   -y, --yes          Skip interactive confirmation prompts.
@@ -123,13 +118,12 @@ die()  { printf '\e[1;31m[fail]\e[0m %s\n' "$*" >&2; exit 1; }
 ORIG_ARGC=$#
 UPDATE_MODE=selfheal   # selfheal | hold | stock
 ADD_INSTALLER=1
-TRIM_CUDA=0
 SKIP_SIG=0
 DRIVER_SPEC=latest     # latest | <branch or version prefix, e.g. 580>
 WORKDIR=""
 IMG=""
-TARGET_ROOT_MIB=8192   # MiB per rootfs-A/B slot; Valve ships 5120
-GROW_ROOTFS=0          # off by default -- --target-root-mib implies it
+TARGET_ROOT_MIB=8192   # MiB per rootfs-A/B slot (default 8 GiB; Valve ships 5120)
+GROW_ROOTFS=1          # 8 GiB rootfs-A/B on by default (--stock-rootfs disables)
 INTERACTIVE=0
 DOWNLOAD_SPEC=""       # "" | latest | stable | beta | preview | main | <ver> | https://...
 DOWNLOAD_DIR=""
@@ -154,10 +148,10 @@ while [[ $# -gt 0 ]]; do
     --hold-updates)    UPDATE_MODE=hold ;;
     --no-hold-updates) UPDATE_MODE=stock ;;
     --no-installer)    ADD_INSTALLER=0 ;;
-    --trim-cuda)       TRIM_CUDA=1 ;;
     --skip-sigcheck)   SKIP_SIG=1 ;;
     --workdir)         WORKDIR="${2:?--workdir needs an argument}"; shift ;;
     --grow-rootfs)     GROW_ROOTFS=1 ;;
+    --stock-rootfs)    GROW_ROOTFS=0; TARGET_ROOT_MIB=5120 ;;
     --target-root-mib) TARGET_ROOT_MIB="${2:?--target-root-mib needs an argument}"; GROW_ROOTFS=1; shift ;;
     --flash-usb)       FLASH_USB=1 ;;
     -y|--yes)          ASSUME_YES=1 ;;
@@ -711,18 +705,17 @@ run_interactive_wizard() {
   # ---- Step 4: Additional Build Options
   printf '\n%b[Step 4/4] Additional Build Options%b\n' "$C" "$R"
   if (( ADD_INSTALLER )); then
-    printf '\n  %bRootfs-A/B partition size (for future driver & OS updates):%b\n' "$B" "$R"
-    printf '   %b[1]%b Stock 5 GiB             %b[RECOMMENDED — Valve default, zero partition-layout changes]%b\n' "$B" "$R" "$G" "$R"
-    printf '   %b[2]%b 8 GiB (--grow-rootfs)   %b(Extra headroom for driver updates / Preview channel; clean on fresh installs)%b\n' "$B" "$R" "$D" "$R"
-    printf '   %b[3]%b Custom size in MiB      %b(e.g. 10240 = 10 GiB)%b\n' "$B" "$R" "$D" "$R"
+    printf '\n  %bRootfs-A/B partition size (for NVIDIA drivers & future SteamOS updates):%b\n' "$B" "$R"
+    printf '   %b[1]%b 8 GiB (8192 MiB)        %b[RECOMMENDED — plenty of room for NVIDIA & SteamOS updates]%b\n' "$B" "$R" "$G" "$R"
+    printf '   %b[2]%b Custom size in MiB      %b(e.g. 10240 = 10 GiB)%b\n' "$B" "$R" "$D" "$R"
+    printf '   %b[3]%b Stock 5 GiB (5120 MiB)  %b(Valve default — tighter headroom for future driver updates)%b\n' "$B" "$R" "$D" "$R"
     while true; do
-      printf '\nSelect rootfs size [1-3] (default 1): '
+      printf '\nSelect rootfs size [1-3] (default 1 = 8 GiB): '
       read -r choice || exit 1
       [[ -n "$choice" ]] || choice=1
       case "$choice" in
-        1) GROW_ROOTFS=0; break ;;
-        2) GROW_ROOTFS=1; TARGET_ROOT_MIB=8192; break ;;
-        3)
+        1) GROW_ROOTFS=1; TARGET_ROOT_MIB=8192; break ;;
+        2)
           printf 'Enter rootfs size in MiB (minimum 5120, e.g. 10240): '
           read -r TARGET_ROOT_MIB || exit 1
           if [[ "$TARGET_ROOT_MIB" =~ ^[1-9][0-9]*$ ]] && (( TARGET_ROOT_MIB >= 5120 )); then
@@ -730,16 +723,13 @@ run_interactive_wizard() {
           fi
           warn "Must be a plain integer >= 5120."
           ;;
+        3) GROW_ROOTFS=0; TARGET_ROOT_MIB=5120; break ;;
         *) warn "Please enter 1, 2, or 3." ;;
       esac
     done
   fi
 
-  printf '\nTrim CUDA/OpenCL/OptiX libraries to save ~350 MB? [y/N] (Recommended: N): '
-  read -r choice || exit 1
-  [[ "${choice,,}" == "y" || "${choice,,}" == "yes" ]] && TRIM_CUDA=1 || TRIM_CUDA=0
-
-  printf 'Disable pacman signature checks inside chroot? [y/N] (Recommended: N): '
+  printf '\nDisable pacman signature checks inside chroot? [y/N] (Recommended: N): '
   read -r choice || exit 1
   [[ "${choice,,}" == "y" || "${choice,,}" == "yes" ]] && SKIP_SIG=1 || SKIP_SIG=0
 
@@ -752,12 +742,11 @@ run_interactive_wizard() {
   printf '%b  Build Summary%b\n' "$B" "$R"
   printf '%b========================================================================%b\n' "$C" "$R"
   printf '  SteamOS Image:    %s\n' "$chosen_img_desc"
-  printf '  NVIDIA Driver:    %s\n' "$DRIVER_SPEC"
+  printf '  NVIDIA Driver:    %s (full driver incl. CUDA/OpenCL/OptiX)\n' "$DRIVER_SPEC"
   printf '  Update Mode:      %s\n' "$UPDATE_MODE"
   printf '  SteamOS Channel:  %s\n' "$STEAMOS_CHANNEL"
   printf '  USB SSD Picker:   %s\n' "$( (( ADD_INSTALLER )) && echo "Enabled (detailed SSD selector)" || echo "Disabled (--no-installer)" )"
-  printf '  Rootfs-A/B Size:  %s\n' "$( (( GROW_ROOTFS )) && echo "${TARGET_ROOT_MIB} MiB (--grow-rootfs)" || echo "Stock 5120 MiB (5 GiB)" )"
-  printf '  Trim CUDA:        %s\n' "$( (( TRIM_CUDA )) && echo "Yes" || echo "No" )"
+  printf '  Rootfs-A/B Size:  %s\n' "$( (( GROW_ROOTFS )) && echo "${TARGET_ROOT_MIB} MiB (8 GiB+ enlarged)" || echo "Stock 5120 MiB (5 GiB)" )"
   printf '  Skip Sigcheck:    %s\n' "$( (( SKIP_SIG )) && echo "Yes" || echo "No" )"
   printf '  Flash USB After:  %s\n' "$( (( FLASH_USB )) && echo "Yes (interactive USB-only picker)" || echo "No" )"
   printf '%b========================================================================%b\n\n' "$C" "$R"
@@ -1205,11 +1194,6 @@ for pkg in "${NEW_PKGS[@]}"; do
   in_chroot "pacman -Qlq $pkg" >> "$FILELIST"
 done
 
-if [[ $TRIM_CUDA -eq 1 ]]; then
-  log "Trimming CUDA/OpenCL/NVVM/OptiX libraries"
-  grep -Ev 'libcuda|libcudadebugger|libnvidia-nvvm|libnvidia-opencl|libnvoptix|nvidia-cuda-mps|OpenCL' \
-    "$FILELIST" > "$FILELIST.trim" && mv "$FILELIST.trim" "$FILELIST"
-fi
 sed 's|^/||' "$FILELIST" > "$FILELIST.rel"
 
 # Space check: pacman -Qlq lists directories too — size only files/symlinks.
@@ -1221,7 +1205,7 @@ MODULES_MB="$(du -sm "$UPPER/usr/lib/modules/$KVER/updates" | cut -f1)"
 AVAIL_MB="$(df -m --output=avail "$MNT" | tail -1 | tr -d ' ')"
 log "Payload ≈ ${PAYLOAD_MB} MB files + ${MODULES_MB} MB modules (before btrfs zstd); rootfs has ${AVAIL_MB} MB free"
 if (( PAYLOAD_MB + MODULES_MB > AVAIL_MB * 2 )); then   # zstd roughly halves it
-  die "Not enough space in rootfs. Rerun with --trim-cuda."
+  die "Not enough free space in the recovery image's rootfs (${AVAIL_MB} MB free) for the NVIDIA driver payload."
 fi
 
 # --------------------------------------------------- install into rootfs
@@ -1821,21 +1805,24 @@ if [[ $ADD_INSTALLER -eq 1 ]]; then
   grep -q 'skipping NVMe sanitize' "$TOOLS/repair_device.sh" || die "sanitize patch failed"
   grep -q 'sanitize failed or unsupported' "$TOOLS/repair_device.sh" || die "sanitize-tolerance patch failed"
 
-  # Enlarge rootfs-A/B — off by default (opt in with --grow-rootfs or
-  # --target-root-mib): a USB built without either flag ends up byte-for-
-  # byte identical here to one built without this feature at all —
-  # PART_SIZE_ROOT stays Valve's stock 5120 and repair_device.sh's
-  # imageroot() is never touched. See patch_grow_rootfs.sh for the full
-  # rationale (why a physical data relocation is needed, not just
-  # resize2fs+sgdisk) and mechanism. Degrades cleanly with a warning if the
-  # companion files aren't present (curl-only download of just this one
-  # script).
+  # Enlarge rootfs-A/B to 8 GiB (8192 MiB) by default — Valve's stock 5 GiB
+  # often runs out of space on NVIDIA driver/OS updates. Pass --stock-rootfs
+  # to leave PART_SIZE_ROOT at 5120 untouched. When patch_grow_rootfs.sh is
+  # present (git clone), both fresh installs AND optional in-place upgrade
+  # growth are wired up; in a single-file curl download, we still patch fresh
+  # installs cleanly inline so 8 GiB works out of the box.
   if (( GROW_ROOTFS )); then
     if [[ -f "$SCRIPT_DIR/patch_grow_rootfs.sh" ]]; then
       source "$SCRIPT_DIR/patch_grow_rootfs.sh"
       patch_grow_rootfs
     else
-      warn "patch_grow_rootfs.sh not found next to this script (curl-only download?) — skipping the rootfs enlarge feature"
+      log "Setting fresh-install rootfs-A/B size to ${TARGET_ROOT_MIB} MiB (standalone mode)"
+      sed -i -e "s|^PART_SIZE_ROOT=\"5120\"|PART_SIZE_ROOT=\"${TARGET_ROOT_MIB}\"|" "$TOOLS/repair_device.sh"
+      grep -q "PART_SIZE_ROOT=\"${TARGET_ROOT_MIB}\"" "$TOOLS/repair_device.sh" || die "rootfs partition-size patch failed"
+      sed -i -e '/^imageroot()$/,/^}$/{s|^  cmd btrfs check "$newroot"$|&\n  local mnt; mnt="$(mktemp -d -p /run)"\n  cmd mount "$newroot" "$mnt"\n  cmd btrfs filesystem resize max "$mnt"\n  cmd umount "$mnt"\n  rmdir -- "$mnt"|}' \
+        "$TOOLS/repair_device.sh"
+      grep -q 'btrfs filesystem resize max' "$TOOLS/repair_device.sh" || die "rootfs grow patch failed"
+      warn "patch_grow_rootfs.sh not found next to this script (curl-only download?) — 8 GiB applies to fresh installs; clone the full repo if you also want in-place grow on existing 5 GiB installs"
     fi
   fi
   bash -n "$TOOLS/repair_device.sh" || die "patched repair_device.sh has a syntax error"

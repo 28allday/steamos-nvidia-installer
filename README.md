@@ -67,18 +67,18 @@ The interactive wizard handles everything for you:
    - Or any local `.img` / `.img.bz2` / `.img.zst` / `.img.zip` file or custom URL
 2. **NVIDIA Open Driver (with live recommendations)** — queries Arch Linux live and shows `latest` *(recommended)*, recent production fallback branches, `580` (pre-590, no `egl-wayland2`), `575` (Valve reference), or any custom version.
 3. **Update Mode & SteamOS Channel (including Preview / Beta / Main)** — choose self-healing updates *(recommended)* and optionally pre-configure the installed system's OS update channel to **`stable`**, **`beta`**, **`preview`**, or **`main`** (applied automatically on first boot of the installed SSD while keeping the full USB SSD installer!).
-4. **Optional build settings & direct USB flashing** — choose rootfs-A/B size (`5 GiB` or `8 GiB` `--grow-rootfs`), CUDA trimming, and optionally flash the finished image straight onto a removable USB stick at the end (using a USB-only safety picker that hides internal drives).
+4. **Optional build settings & direct USB flashing** — uses **8 GiB rootfs-A/B by default** (plenty of room for the full NVIDIA driver including CUDA/OpenCL/OptiX and future SteamOS updates; `--stock-rootfs` keeps 5 GiB), and optionally flashes the finished image straight onto a removable USB stick at the end (using a USB-only safety picker that hides internal drives).
 
 ### Non-interactive / fully scripted automation
 
 Everything in the wizard is also available via CLI flags — no manual downloads needed:
 
 ```bash
-# Download latest stable SteamOS recovery + latest Arch NVIDIA driver automatically:
+# Download latest stable SteamOS recovery + latest Arch NVIDIA driver (8 GiB rootfs by default):
 sudo ./steamos-nvidia-installer.sh --download latest
 
-# Download latest stable recovery + pre-configure SteamOS Preview channel + 8 GiB rootfs:
-sudo ./steamos-nvidia-installer.sh --download stable --steamos-channel preview --grow-rootfs --driver latest
+# Download latest stable recovery + pre-configure SteamOS Preview channel:
+sudo ./steamos-nvidia-installer.sh --download stable --steamos-channel preview --driver latest
 
 # Download the newest SteamOS Beta/Preview raw .img.zst build directly:
 sudo ./steamos-nvidia-installer.sh --download beta --driver latest
@@ -179,24 +179,12 @@ Alternative update modes at build time:
 | `--hold-updates` | Steam always reports "up to date" — OS is frozen |
 | `--no-hold-updates` | Stock updates — **an OS update will remove the driver** |
 
-## Growing rootfs-A/B (experimental, off by default)
+## 8 GiB rootfs-A/B (enabled by default)
 
-> **Experimental.** This moves your home partition's data on disk. It is
-> checksum-verified and asks before it starts, but it has not been tested on
-> the maintainer's hardware. Back up anything you can't lose before using it.
+Valve ships rootfs-A/B at 5 GiB, which frequently hits "no space left on device" during NVIDIA driver or SteamOS updates. This fork enables **8 GiB (8192 MiB) rootfs-A/B by default** (customizable via `--target-root-mib SIZE`, or opt out with `--stock-rootfs`):
 
-Valve ships rootfs-A/B at 5GiB, which "no space left on device"s on pretty much any real
-driver install or update. Pass `--grow-rootfs` when building the USB (or
-`--target-root-mib SIZE`, which implies it) to grow them instead:
-
-- **Fresh install** — with `--grow-rootfs`, Step 4's "Install SteamOS (NVIDIA) to Hard
-  Drive" sizes rootfs-A/B at 8GiB (or whatever `--target-root-mib` names) from the start.
-- **Repair an existing install** — booting a USB built with `--grow-rootfs` and choosing
-  "Upgrade SteamOS (NVIDIA) — keeps games & data" prompts a dialog asking whether to grow
-  rootfs-A/B in place (games, saves, and Steam login are untouched either way).
-
-Without either flag, a USB behaves exactly as it always has: Valve's stock 5GiB,
-nothing about `repair_device.sh` touched.
+- **Fresh install** — "Install SteamOS (NVIDIA) to Hard Drive" creates rootfs-A and rootfs-B at 8 GiB cleanly from the start (costs only 6 GiB total extra space; no data relocation involved), and self-healing updates automatically keep the btrfs filesystem expanded to fill all 8 GiB on every future SteamOS update.
+- **Upgrade an existing 5 GiB install** — "Upgrade SteamOS (NVIDIA) — keeps games & data" prompts a dialog asking whether to grow rootfs-A/B in place (**Grow now** vs **Skip**). Note: growing an *already existing* 5 GiB install in place moves `/home` data on disk (checksum-verified, resumable, still considered experimental — back up important data before choosing **Grow now**, or click **Skip** to keep existing sizes). On systems already installed at 8 GiB, nothing is moved.
 
 The extra room is also what makes
 [decky-nvidia-update](https://github.com/moi952/decky-nvidia-update) practical — a Decky
@@ -221,13 +209,12 @@ and switch driver versions at will, without ever touching a USB stick again.
 --hold-updates          Hard-hold OS updates instead of self-healing.
 --no-hold-updates       Stock update behaviour (driver lost on update!).
 --no-installer          Skip the desktop installer — just a bootable patched OS.
---trim-cuda             Drop CUDA/OpenCL/OptiX libraries (~350 MB smaller).
 --skip-sigcheck         Disable pacman signature checks in the build chroot.
 --workdir DIR           Build cache location (~3 GB, speeds up reruns).
---grow-rootfs           Grow rootfs-A/B beyond Valve's stock 5GiB (off by
-                        default; implied by --target-root-mib).
---target-root-mib MIB   Size rootfs-A/B are grown to when --grow-rootfs is
-                        active (default 8192 = 8GiB; Valve ships 5120).
+--target-root-mib MIB   Size of rootfs-A/B in MiB (default 8192 = 8 GiB;
+                        Valve ships 5120 = 5 GiB).
+--stock-rootfs          Keep Valve's stock 5 GiB rootfs-A/B instead of 8 GiB.
+--grow-rootfs           Enlarge rootfs-A/B (default; kept for compatibility).
 --flash-usb             Offer an interactive USB-only flasher after building.
 -y, --yes               Skip interactive confirmation prompts.
 ```
