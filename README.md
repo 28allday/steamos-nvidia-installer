@@ -51,24 +51,39 @@ curl -O https://raw.githubusercontent.com/Miustone/steamos-nvidia-installer/main
 chmod +x steamos-nvidia-installer.sh
 ```
 
-## Step 1 — Download the official SteamOS recovery image
+## Step 1 — Run the interactive wizard (fully automated!)
 
-Get it straight from Valve:
-
-**https://help.steampowered.com/en/faqs/view/65B4-2AA3-5F37-4227#install**
-
-Download the recovery image and decompress it — you end up with a `.img` file:
+Just run the script with **no arguments** (or `--interactive` / `-i`):
 
 ```bash
-bunzip2 steamdeck-*.img.bz2
+sudo ./steamos-nvidia-installer.sh
 ```
 
-## Step 2 — Build the NVIDIA installer image
+The interactive wizard handles everything for you:
 
-Put the `.img` next to the script and run it (with no argument it
-auto-detects a single recovery image sitting beside it):
+1. **SteamOS Image (auto-downloaded & cached from Valve)** — queries Valve's live servers and lets you pick:
+   - The **latest official SteamOS Recovery/Repair image** *(recommended — full one-click USB SSD installer)*
+   - **SteamOS Beta / Preview raw `.img.zst` builds** directly from Valve's `/steamdeck/` index *(direct-boot/flash image)*
+   - Or any local `.img` / `.img.bz2` / `.img.zst` / `.img.zip` file or custom URL
+2. **NVIDIA Open Driver (with live recommendations)** — queries Arch Linux live and shows `latest` *(recommended)*, recent production fallback branches, `580` (pre-590, no `egl-wayland2`), `575` (Valve reference), or any custom version.
+3. **Update Mode & SteamOS Channel (including Preview / Beta / Main)** — choose self-healing updates *(recommended)* and optionally pre-configure the installed system's OS update channel to **`stable`**, **`beta`**, **`preview`**, or **`main`** (applied automatically on first boot of the installed SSD while keeping the full USB SSD installer!).
+4. **Optional build settings & direct USB flashing** — choose rootfs-A/B size (`5 GiB` or `8 GiB` `--grow-rootfs`), CUDA trimming, and optionally flash the finished image straight onto a removable USB stick at the end (using a USB-only safety picker that hides internal drives).
+
+### Non-interactive / fully scripted automation
+
+Everything in the wizard is also available via CLI flags — no manual downloads needed:
 
 ```bash
+# Download latest stable SteamOS recovery + latest Arch NVIDIA driver automatically:
+sudo ./steamos-nvidia-installer.sh --download latest
+
+# Download latest stable recovery + pre-configure SteamOS Preview channel + 8 GiB rootfs:
+sudo ./steamos-nvidia-installer.sh --download stable --steamos-channel preview --grow-rootfs --driver latest
+
+# Download the newest SteamOS Beta/Preview raw .img.zst build directly:
+sudo ./steamos-nvidia-installer.sh --download beta --driver latest
+
+# Or use an already-downloaded local image (.img, .img.bz2, .img.zst, or .img.zip):
 sudo ./steamos-nvidia-installer.sh steamdeck-<version>.img
 ```
 
@@ -76,7 +91,7 @@ This copies the image (**the original is never modified**), resolves the
 NVIDIA open driver from Arch Linux (the current one, or the branch you asked
 for with `--driver`), pins it to permanent archive URLs, verifies every binary is compatible with the image's glibc, compiles
 the kernel module against the image's exact kernel in a throwaway build
-chroot, installs the driver, and adds a one-click installer to the desktop.
+chroot, installs the driver, and adds the detailed one-click SSD installer to the desktop.
 Takes roughly 10–20 minutes. The result is:
 
 ```
@@ -193,6 +208,14 @@ and switch driver versions at will, without ever touching a USB stick again.
 ## All options
 
 ```
+-i, --interactive       Launch the guided interactive setup wizard (auto-starts
+                        when run with no arguments in a terminal).
+--download [SPEC]       Auto-download & decompress a SteamOS image from Valve:
+                        latest/stable (default), beta, preview, main, a version
+                        like 3.8.14 or 3.9.7, or a direct URL.
+--download-dir DIR      Cache directory for downloaded SteamOS images.
+--steamos-channel CH    Pre-configure OS update channel on the installed SSD:
+                        stable (default), beta, preview, or main.
 --driver SPEC           Driver to install: latest (default), or a branch/version
                         prefix — 580, 580.105.08, 580.105.08-4.
 --hold-updates          Hard-hold OS updates instead of self-healing.
@@ -205,6 +228,8 @@ and switch driver versions at will, without ever touching a USB stick again.
                         default; implied by --target-root-mib).
 --target-root-mib MIB   Size rootfs-A/B are grown to when --grow-rootfs is
                         active (default 8192 = 8GiB; Valve ships 5120).
+--flash-usb             Offer an interactive USB-only flasher after building.
+-y, --yes               Skip interactive confirmation prompts.
 ```
 
 ## Troubleshooting

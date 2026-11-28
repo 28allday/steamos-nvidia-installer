@@ -53,6 +53,23 @@
 #      system once you set a password).
 #
 # Options:
+#   -i, --interactive  Launch the guided interactive wizard (downloads SteamOS
+#                      Stable Recovery or Beta/Preview images, lets you pick an
+#                      NVIDIA driver branch with recommendations, choose update
+#                      mode/channel, rootfs size, and optionally flash to USB).
+#                      Starts automatically when run with no arguments on a TTY.
+#   --download [SPEC]  Automatically download & decompress a SteamOS image from
+#                      Valve's servers: "latest"/"stable" (default — newest
+#                      official recovery/repair image), "beta"/"preview"/"main"
+#                      (newest downloadable .img.zst build for that branch), a
+#                      version like "3.8.14" or "3.9.7", or a direct URL.
+#   --download-dir DIR Cache directory for downloaded SteamOS images (default:
+#                      alongside this script).
+#   --steamos-channel CH
+#                      Pre-configure the SteamOS OS update channel on the
+#                      installed system: stable (default), beta, preview, main.
+#                      Applied once on first boot of the installed SSD (keeps
+#                      the full USB SSD installer + self-healing NVIDIA updates).
 #   --driver SPEC      Which NVIDIA driver to install. "latest" (default) =
 #                      whatever current Arch ships. Otherwise a branch or
 #                      version prefix — 580, 580.105.08, 580.105.08-4 — and
@@ -81,6 +98,9 @@
 #                      (8GiB); Valve ships 5120. Applies to both a fresh
 #                      "all" install and an existing install's "system"
 #                      repair-time grow.
+#   --flash-usb        After building, interactively pick a removable USB stick
+#                      (never internal drives) and flash the image directly.
+#   -y, --yes          Skip interactive confirmation prompts.
 #
 # Host needs: Arch-ish Linux, losetup, btrfs-progs, rsync, curl, kmod, zstd,
 # python3, readelf (binutils).
@@ -91,6 +111,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "$(realpath -- "$0")")" && pwd)"
+STEAMOS_RECOVERY_URL="https://steamdeck-images.steamos.cloud/recovery"
+STEAMOS_BUILDS_URL="https://steamdeck-images.steamos.cloud/steamdeck"
 
 # ---------------------------------------------------------------- helpers
 log()  { printf '\e[1;35m[nvidia-usb]\e[0m %s\n' "$*"; }
@@ -98,6 +120,7 @@ warn() { printf '\e[1;33m[warn]\e[0m %s\n' "$*" >&2; }
 die()  { printf '\e[1;31m[fail]\e[0m %s\n' "$*" >&2; exit 1; }
 
 # ------------------------------------------------------------------- args
+ORIG_ARGC=$#
 UPDATE_MODE=selfheal   # selfheal | hold | stock
 ADD_INSTALLER=1
 TRIM_CUDA=0
@@ -107,9 +130,26 @@ WORKDIR=""
 IMG=""
 TARGET_ROOT_MIB=8192   # MiB per rootfs-A/B slot; Valve ships 5120
 GROW_ROOTFS=0          # off by default -- --target-root-mib implies it
+INTERACTIVE=0
+DOWNLOAD_SPEC=""       # "" | latest | stable | beta | preview | main | <ver> | https://...
+DOWNLOAD_DIR=""
+STEAMOS_CHANNEL=stable # stable | beta | preview | main
+FLASH_USB=0
+ASSUME_YES=0
+RAW_IMAGE_SELECTED=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    -i|--interactive)  INTERACTIVE=1 ;;
+    --download)
+      if [[ $# -ge 2 && "$2" != -* ]]; then
+        DOWNLOAD_SPEC="$2"; shift
+      else
+        DOWNLOAD_SPEC="latest"
+      fi
+      ;;
+    --download-dir)    DOWNLOAD_DIR="${2:?--download-dir needs an argument}"; shift ;;
+    --steamos-channel) STEAMOS_CHANNEL="${2:?--steamos-channel needs an argument}"; shift ;;
     --driver)          DRIVER_SPEC="${2:?--driver needs an argument}"; shift ;;
     --hold-updates)    UPDATE_MODE=hold ;;
     --no-hold-updates) UPDATE_MODE=stock ;;
@@ -119,7 +159,9 @@ while [[ $# -gt 0 ]]; do
     --workdir)         WORKDIR="${2:?--workdir needs an argument}"; shift ;;
     --grow-rootfs)     GROW_ROOTFS=1 ;;
     --target-root-mib) TARGET_ROOT_MIB="${2:?--target-root-mib needs an argument}"; GROW_ROOTFS=1; shift ;;
-    -h|--help)         sed -n '2,86p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --flash-usb)       FLASH_USB=1 ;;
+    -y|--yes)          ASSUME_YES=1 ;;
+    -h|--help)         awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
     -*)                die "Unknown option: $1" ;;
     *)                 IMG="$1" ;;
   esac
@@ -127,23 +169,659 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $EUID -eq 0 ]] || die "Run as root (sudo)."
+
+# Auto-launch the interactive wizard when invoked with no arguments on a TTY.
+if (( ORIG_ARGC == 0 && INTERACTIVE == 0 )) && [[ -t 0 && -t 1 ]]; then
+  INTERACTIVE=1
+fi
+
+[[ -n "$DOWNLOAD_DIR" ]] || DOWNLOAD_DIR="$SCRIPT_DIR"
+
+# ---------------------------------- SteamOS / NVIDIA discovery & download
+# Query Valve's official /recovery/ index for Steam Deck repair/recovery images.
+# Outputs tab-separated lines: version \t kind \t filename \t url
+fetch_steamos_recovery_catalog() {
+  python3 - "$STEAMOS_RECOVERY_URL" <<'PY' 2>/dev/null || true
+import re, sys, urllib.request
+
+base = sys.argv[1].rstrip("/")
+req = urllib.request.Request(base + "/", headers={"User-Agent": "steamos-nvidia-installer"})
+with urllib.request.urlopen(req, timeout=15) as r:
+    html = r.read().decode("utf-8", "ignore")
+
+hrefs = sorted(set(re.findall(r'href="(steamdeck-(?:oobe-)?repair-[^"]+\.img\.bz2)"', html)))
+items = []
+for fn in hrefs:
+    m = re.search(r'-(\d+\.\d+(?:\.\d+)*)\.img\.bz2$', fn)
+    ver = m.group(1) if m else "0"
+    ver_key = tuple(int(x) for x in ver.split("."))
+    m_date = re.search(r'repair-(\d{8}\.\d+)-', fn)
+    date_key = m_date.group(1) if m_date else ""
+    kind = "OOBE Recovery" if "oobe-repair" in fn else "Recovery"
+    items.append((ver_key, date_key, ver, kind, fn, f"{base}/{fn}"))
+
+items.sort(key=lambda x: (x[0], x[1]), reverse=True)
+for _, _, ver, kind, fn, url in items:
+    print(f"{ver}\t{kind}\t{fn}\t{url}")
+PY
+}
+
+# Query Valve's /steamdeck/ build index for recent Beta/Preview/Main builds
+# that ship a downloadable .img.zst (or .img.bz2) disk image.
+# Outputs tab-separated lines: version \t branch \t buildid \t filename \t url
+fetch_steamos_preview_catalog() {
+  python3 - "$STEAMOS_BUILDS_URL" <<'PY' 2>/dev/null || true
+import concurrent.futures, json, re, sys, urllib.request
+
+base = sys.argv[1].rstrip("/")
+def get_text(url, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": "steamos-nvidia-installer"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "ignore")
+
+html = get_text(base + "/", timeout=15)
+dirs = sorted(set(re.findall(r'href="(\d{8}\.\d+)/"', html)), reverse=True)[:24]
+
+def inspect_dir(d):
+    try:
+        sub = get_text(f"{base}/{d}/", timeout=8)
+    except Exception:
+        return None
+    imgs = re.findall(r'href="(steamdeck-[^"]+\.img\.(?:zst|bz2))"', sub)
+    if not imgs:
+        return None
+    fn = sorted(set(imgs))[0]
+    branch = "preview"
+    ver = ""
+    buildid = d
+    mans = re.findall(r'href="([^"]+\.manifest\.json)"', sub)
+    if mans:
+        try:
+            m = json.loads(get_text(f"{base}/{d}/{mans[0]}", timeout=8))
+            branch = str(m.get("branch") or branch)
+            ver = str(m.get("version") or "")
+            buildid = str(m.get("buildid") or d)
+        except Exception:
+            pass
+    if not ver:
+        mv = re.search(r'-(\d+\.\d+(?:\.\d+)*)\.img\.', fn)
+        ver = mv.group(1) if mv else d
+    ver_key = tuple(int(x) for x in re.findall(r'\d+', ver))
+    return (d, ver_key, ver, branch, buildid, fn, f"{base}/{d}/{fn}")
+
+results = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    for res in ex.map(inspect_dir, dirs):
+        if res:
+            results.append(res)
+
+results.sort(key=lambda x: (x[0], x[1]), reverse=True)
+for _, _, ver, branch, buildid, fn, url in results[:8]:
+    print(f"{ver}\t{branch}\t{buildid}\t{fn}\t{url}")
+PY
+}
+
+# Query Arch Linux for live latest nvidia-open version and recent archived major branches.
+# Outputs lines:
+#   LATEST \t <pkgver-pkgrel>
+#   BRANCH \t <major> \t <newest_pkgver-pkgrel>
+fetch_nvidia_driver_catalog() {
+  python3 - <<'PY' 2>/dev/null || true
+import json, re, urllib.request
+
+def get_text(url, timeout=12):
+    req = urllib.request.Request(url, headers={"User-Agent": "steamos-nvidia-installer"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "ignore")
+
+latest = ""
+try:
+    data = json.loads(get_text("https://archlinux.org/packages/search/json/?name=nvidia-utils"))
+    res = [p for p in data.get("results", []) if p.get("repo") in ("core", "extra", "multilib") and p.get("arch") == "x86_64"]
+    if res:
+        latest = f"{res[0]['pkgver']}-{res[0]['pkgrel']}"
+except Exception:
+    pass
+
+if latest:
+    print(f"LATEST\t{latest}")
+
+try:
+    html = get_text("https://archive.archlinux.org/packages/n/nvidia-utils/", timeout=15)
+    pkgs = set(re.findall(r'nvidia-utils-(\d+\.\d+(?:\.\d+)*-\d+)-x86_64\.pkg\.tar\.zst', html))
+    by_major = {}
+    for ver in pkgs:
+        major = int(ver.split(".", 1)[0])
+        if major < 570:
+            continue
+        nums = tuple(int(x) for x in re.findall(r'\d+', ver))
+        if major not in by_major or nums > by_major[major][0]:
+            by_major[major] = (nums, ver)
+    for major in sorted(by_major.keys(), reverse=True):
+        print(f"BRANCH\t{major}\t{by_major[major][1]}")
+except Exception:
+    pass
+PY
+}
+
+# Extract a compressed SteamOS image (.bz2, .zst, .zip) into an uncompressed .img
+# beside it, caching the result atomically. Prints the final .img path to stdout.
+extract_image_if_needed() {
+  local src="$1"
+  local out_img=""
+  case "$src" in
+    *.img)
+      printf '%s\n' "$src"
+      return 0
+      ;;
+    *.img.bz2)
+      out_img="${src%.bz2}"
+      if [[ -s "$out_img" ]]; then
+        log "Using already-extracted image: $out_img" >&2
+        printf '%s\n' "$out_img"
+        return 0
+      fi
+      log "Decompressing $(basename "$src") → $(basename "$out_img") (this may take a minute)" >&2
+      rm -f "$out_img.extract.part"
+      if command -v pbzip2 >/dev/null 2>&1; then
+        pbzip2 -dc "$src" > "$out_img.extract.part"
+      elif command -v bzip2 >/dev/null 2>&1; then
+        bzip2 -dc "$src" > "$out_img.extract.part"
+      else
+        python3 -c 'import bz2, shutil, sys
+with bz2.open(sys.argv[1], "rb") as s, open(sys.argv[2], "wb") as d:
+    shutil.copyfileobj(s, d, 1024 * 1024)' "$src" "$out_img.extract.part"
+      fi
+      mv "$out_img.extract.part" "$out_img"
+      printf '%s\n' "$out_img"
+      ;;
+    *.img.zst)
+      out_img="${src%.zst}"
+      if [[ -s "$out_img" ]]; then
+        log "Using already-extracted image: $out_img" >&2
+        printf '%s\n' "$out_img"
+        return 0
+      fi
+      log "Decompressing $(basename "$src") → $(basename "$out_img")" >&2
+      rm -f "$out_img.extract.part"
+      zstd -dc "$src" > "$out_img.extract.part"
+      mv "$out_img.extract.part" "$out_img"
+      printf '%s\n' "$out_img"
+      ;;
+    *.img.zip|*.zip)
+      out_img="${src%.zip}"
+      [[ "$out_img" == *.img ]] || out_img="${out_img}.img"
+      if [[ -s "$out_img" ]]; then
+        log "Using already-extracted image: $out_img" >&2
+        printf '%s\n' "$out_img"
+        return 0
+      fi
+      log "Extracting $(basename "$src") → $(basename "$out_img")" >&2
+      rm -f "$out_img.extract.part"
+      python3 -c 'import shutil, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    imgs = [n for n in zf.namelist() if n.endswith(".img")]
+    if not imgs: raise SystemExit("No .img file inside zip archive")
+    with zf.open(imgs[0]) as s, open(sys.argv[2], "wb") as d:
+        shutil.copyfileobj(s, d, 1024 * 1024)' "$src" "$out_img.extract.part"
+      mv "$out_img.extract.part" "$out_img"
+      printf '%s\n' "$out_img"
+      ;;
+    *)
+      die "Unsupported image format: $src (expected .img, .img.bz2, .img.zst, or .img.zip)"
+      ;;
+  esac
+}
+
+# Download a SteamOS image URL into $DOWNLOAD_DIR (resumable, cached) and
+# decompress it to .img. Prints the final .img path to stdout.
+download_steamos_url() {
+  local url="$1"
+  mkdir -p "$DOWNLOAD_DIR"
+  local fname="${url##*/}"
+  fname="${fname%%\?*}"
+  [[ -n "$fname" ]] || die "Could not determine filename from URL: $url"
+
+  local target_img="$DOWNLOAD_DIR/$fname"
+  case "$fname" in
+    *.img.bz2) target_img="$DOWNLOAD_DIR/${fname%.bz2}" ;;
+    *.img.zst) target_img="$DOWNLOAD_DIR/${fname%.zst}" ;;
+    *.img.zip) target_img="$DOWNLOAD_DIR/${fname%.zip}" ;;
+  esac
+  if [[ -s "$target_img" ]]; then
+    log "Image already cached locally: $target_img" >&2
+    printf '%s\n' "$target_img"
+    return 0
+  fi
+
+  local archive="$DOWNLOAD_DIR/$fname"
+  if [[ -s "$archive" ]]; then
+    log "Archive already downloaded: $archive" >&2
+  else
+    log "Downloading $fname (~3.3 GB) from Valve..." >&2
+    log "  URL: $url" >&2
+    curl -fL --progress-bar -C - "$url" -o "$archive.part" \
+      || die "Download failed: $url"
+    mv "$archive.part" "$archive"
+  fi
+  extract_image_if_needed "$archive"
+}
+
+# Resolve a --download SPEC non-interactively and download+extract the image.
+resolve_and_download_spec() {
+  local spec="$1"
+  if [[ "$spec" =~ ^https?:// ]]; then
+    [[ "$spec" == *"/steamdeck/"* && "$spec" != *"repair"* ]] && RAW_IMAGE_SELECTED=1
+    download_steamos_url "$spec"
+    return 0
+  fi
+
+  local rec_lines=() prev_lines=()
+  log "Querying Valve's SteamOS image catalog..." >&2
+  mapfile -t rec_lines < <(fetch_steamos_recovery_catalog)
+  case "$spec" in
+    latest|stable)
+      [[ ${#rec_lines[@]} -gt 0 ]] || die "Could not fetch recovery catalog from $STEAMOS_RECOVERY_URL"
+      IFS=$'\t' read -r ver kind fn url <<< "${rec_lines[0]}"
+      log "Selected latest official SteamOS $ver ($kind): $fn" >&2
+      download_steamos_url "$url"
+      return 0
+      ;;
+    beta|preview|main)
+      mapfile -t prev_lines < <(fetch_steamos_preview_catalog)
+      local line ver br bid fn url matched_url="" matched_desc=""
+      for line in "${prev_lines[@]}"; do
+        IFS=$'\t' read -r ver br bid fn url <<< "$line"
+        if [[ "${br,,}" == "${spec,,}" ]]; then
+          matched_url="$url"; matched_desc="SteamOS $ver [$br] ($fn)"; break
+        fi
+      done
+      if [[ -z "$matched_url" && ${#prev_lines[@]} -gt 0 ]]; then
+        IFS=$'\t' read -r ver br bid fn url <<< "${prev_lines[0]}"
+        warn "Valve does not currently publish a standalone .img.zst for branch '$spec' — newest available pre-release disk image is SteamOS $ver [$br]." >&2
+        warn "Tip: To track '$spec' WITH the full USB SSD installer, use '--download stable --steamos-channel $spec' instead!" >&2
+        matched_url="$url"; matched_desc="SteamOS $ver [$br] ($fn)"
+      fi
+      [[ -n "$matched_url" ]] || die "No downloadable SteamOS $spec image found on $STEAMOS_BUILDS_URL"
+      log "Selected pre-release raw image: $matched_desc" >&2
+      RAW_IMAGE_SELECTED=1
+      ADD_INSTALLER=0
+      download_steamos_url "$matched_url"
+      return 0
+      ;;
+    *)
+      # Match specific version in recovery catalog first, then preview catalog
+      local line ver kind br bid fn url
+      for line in "${rec_lines[@]}"; do
+        IFS=$'\t' read -r ver kind fn url <<< "$line"
+        if [[ "$ver" == "$spec"* || "$fn" == *"$spec"* ]]; then
+          log "Matched official SteamOS $ver ($kind): $fn" >&2
+          download_steamos_url "$url"
+          return 0
+        fi
+      done
+      mapfile -t prev_lines < <(fetch_steamos_preview_catalog)
+      for line in "${prev_lines[@]}"; do
+        IFS=$'\t' read -r ver br bid fn url <<< "$line"
+        if [[ "$ver" == "$spec"* || "$fn" == *"$spec"* ]]; then
+          log "Matched SteamOS $ver [$br] raw image: $fn" >&2
+          RAW_IMAGE_SELECTED=1
+          ADD_INSTALLER=0
+          download_steamos_url "$url"
+          return 0
+        fi
+      done
+      die "No SteamOS image matching '$spec' found on Valve's servers."
+      ;;
+  esac
+}
+
+# Interactive guided setup wizard (SteamOS + Preview + NVIDIA driver + options)
+run_interactive_wizard() {
+  local B='\e[1m' C='\e[1;36m' G='\e[1;32m' Y='\e[1;33m' D='\e[2m' R='\e[0m'
+  printf '\n%b========================================================================%b\n' "$C" "$R"
+  printf '%b  SteamOS NVIDIA USB Installer Builder — Interactive Setup Wizard%b\n' "$B" "$R"
+  printf '%b========================================================================%b\n' "$C" "$R"
+  printf '%b  Builds a bootable SteamOS USB installer with NVIDIA open drivers%b\n' "$D" "$R"
+  printf '%b  (RTX 20-series / GTX 16-series and newer) and a detailed SSD picker.%b\n\n' "$D" "$R"
+
+  # ---- Step 1: SteamOS image selection
+  printf '%b[Step 1/4] SteamOS Image Selection%b\n' "$C" "$R"
+  printf '%bFetching live SteamOS Recovery & Preview catalogs from Valve...%b\n' "$D" "$R"
+
+  local -a local_imgs=() rec_lines=() prev_lines=()
+  mapfile -t local_imgs < <(find "$DOWNLOAD_DIR" -maxdepth 1 \
+    \( -name '*.img' -o -name '*.img.bz2' -o -name '*.img.zst' -o -name '*.img.zip' \) \
+    ! -name '*-nvidia*.img*' 2>/dev/null | sort -r)
+  mapfile -t rec_lines  < <(fetch_steamos_recovery_catalog)
+  mapfile -t prev_lines < <(fetch_steamos_preview_catalog)
+
+  local -a opt_kind=() opt_val=() opt_label=()
+  local idx=0 line ver kind br bid fn url f
+
+  # Option group A: Official Stable Recovery Images (Recommended)
+  if (( ${#rec_lines[@]} > 0 )); then
+    printf '\n  %bOfficial SteamOS Recovery Images (Full USB SSD Installer):%b\n' "$B" "$R"
+    local r_shown=0
+    for line in "${rec_lines[@]}"; do
+      IFS=$'\t' read -r ver kind fn url <<< "$line"
+      (( ++idx ))
+      opt_kind+=("recovery")
+      opt_val+=("$url")
+      local tag=""
+      if (( r_shown == 0 )); then
+        tag="  ${G}[RECOMMENDED — latest stable recovery + USB SSD installer]${R}"
+      else
+        tag="  ${D}(older ${kind})${R}"
+      fi
+      opt_label+=("SteamOS ${ver} (${kind})")
+      printf '   %b[%d]%b SteamOS %-7s (%-13s)%b\n' "$B" "$idx" "$R" "$ver" "$kind" "$tag"
+      (( ++r_shown ))
+      (( r_shown >= 4 )) && break
+    done
+  fi
+
+  # Option group B: Already downloaded local images
+  if (( ${#local_imgs[@]} > 0 )); then
+    printf '\n  %bLocal Images Found in %s:%b\n' "$B" "$DOWNLOAD_DIR" "$R"
+    for f in "${local_imgs[@]}"; do
+      (( ++idx ))
+      opt_kind+=("local")
+      opt_val+=("$f")
+      opt_label+=("Local: $(basename "$f")")
+      printf '   %b[%d]%b %s  %b(local file)%b\n' "$B" "$idx" "$R" "$(basename "$f")" "$D" "$R"
+    done
+  fi
+
+  # Option group C: SteamOS Beta / Preview raw .img.zst builds
+  if (( ${#prev_lines[@]} > 0 )); then
+    printf '\n  %bSteamOS Beta / Preview Raw Images (direct boot/flash, no USB repair desktop):%b\n' "$B" "$R"
+    printf '  %bTip: Want Preview/Beta WITH the USB SSD installer? Pick [1] above and select%b\n' "$D" "$R"
+    printf '  %b     the Beta/Preview update channel in Step 3!%b\n' "$D" "$R"
+    local p_shown=0
+    for line in "${prev_lines[@]}"; do
+      IFS=$'\t' read -r ver br bid fn url <<< "$line"
+      (( ++idx ))
+      opt_kind+=("preview_raw")
+      opt_val+=("$url")
+      opt_label+=("SteamOS ${ver} [${br} raw .img.zst]")
+      printf '   %b[%d]%b SteamOS %-7s [%s] (%s)  %b(direct boot / --no-installer)%b\n' \
+        "$B" "$idx" "$R" "$ver" "${br^^}" "$bid" "$Y" "$R"
+      (( ++p_shown ))
+      (( p_shown >= 4 )) && break
+    done
+  fi
+
+  # Custom URL / Path option
+  (( ++idx ))
+  opt_kind+=("custom")
+  opt_val+=("")
+  opt_label+=("Custom path or URL")
+  printf '\n   %b[%d]%b Enter custom local file path or direct download URL\n' "$B" "$idx" "$R"
+
+  local chosen_img_kind="" chosen_img_val="" chosen_img_desc="" choice=""
+  while true; do
+    printf '\nSelect SteamOS image [1-%d] (default 1): ' "$idx"
+    read -r choice || exit 1
+    [[ -n "$choice" ]] || choice=1
+    if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= idx )); then
+      chosen_img_kind="${opt_kind[$((choice - 1))]}"
+      chosen_img_val="${opt_val[$((choice - 1))]}"
+      chosen_img_desc="${opt_label[$((choice - 1))]}"
+      if [[ "$chosen_img_kind" == "custom" ]]; then
+        printf 'Enter local path (.img/.bz2/.zst/.zip) or https:// URL: '
+        read -r chosen_img_val || exit 1
+        [[ -n "$chosen_img_val" ]] || { warn "Path/URL cannot be empty."; continue; }
+        chosen_img_desc="$chosen_img_val"
+      fi
+      break
+    fi
+    warn "Please enter a number between 1 and $idx."
+  done
+
+  if [[ "$chosen_img_kind" == "preview_raw" ]]; then
+    RAW_IMAGE_SELECTED=1
+    ADD_INSTALLER=0
+    printf '%b  → Note: Raw Beta/Preview image selected — building as direct-boot/flash image (--no-installer).%b\n' "$Y" "$R"
+  fi
+
+  # ---- Step 2: NVIDIA Open Driver selection with recommendations
+  printf '\n%b[Step 2/4] NVIDIA Open Driver Selection (Turing / GTX 16xx / RTX 20xx+ required)%b\n' "$C" "$R"
+  printf '%bFetching live NVIDIA driver versions from Arch Linux...%b\n' "$D" "$R"
+
+  local nv_latest=""
+  local -a nv_majors=() nv_vers=()
+  local nv_line nv_tag nv_a nv_b
+  while IFS=$'\t' read -r nv_tag nv_a nv_b; do
+    case "$nv_tag" in
+      LATEST) nv_latest="$nv_a" ;;
+      BRANCH) nv_majors+=("$nv_a"); nv_vers+=("$nv_b") ;;
+    esac
+  done < <(fetch_nvidia_driver_catalog)
+
+  local -a drv_specs=() drv_descs=()
+  local d_idx=0
+  local latest_major="${nv_latest%%.*}"
+
+  # 1) Latest (always recommended)
+  (( ++d_idx ))
+  drv_specs+=("latest")
+  drv_descs+=("latest${nv_latest:+ ($nv_latest)}")
+  printf '\n   %b[%d]%b latest %-14s %b[RECOMMENDED — newest Arch nvidia-open; best for RTX 50/40/30/20]%b\n' \
+    "$B" "$d_idx" "$R" "${nv_latest:+($nv_latest)}" "$G" "$R"
+
+  # 2) Up to 2 recent previous major branches (excluding latest_major, 580, 575 which get dedicated hints)
+  local prev_added=0 i maj mv
+  for (( i=0; i<${#nv_majors[@]}; i++ )); do
+    maj="${nv_majors[$i]}"; mv="${nv_vers[$i]}"
+    [[ "$maj" == "$latest_major" || "$maj" == "580" || "$maj" == "575" ]] && continue
+    (( ++d_idx ))
+    drv_specs+=("$maj")
+    drv_descs+=("$maj ($mv)")
+    if (( prev_added == 0 )); then
+      printf '   %b[%d]%b %-21s %b(Previous production branch — good fallback if latest has regressions)%b\n' \
+        "$B" "$d_idx" "$R" "$maj ($mv)" "$D" "$R"
+    else
+      printf '   %b[%d]%b %-21s %b(Mature recent branch)%b\n' \
+        "$B" "$d_idx" "$R" "$maj ($mv)" "$D" "$R"
+    fi
+    (( ++prev_added ))
+    (( prev_added >= 2 )) && break
+  done
+
+  # 3) Always show 580 (pre-590, no egl-wayland2) and 575 (Valve reference)
+  local v580="" v575=""
+  for (( i=0; i<${#nv_majors[@]}; i++ )); do
+    [[ "${nv_majors[$i]}" == "580" ]] && v580="${nv_vers[$i]}"
+    [[ "${nv_majors[$i]}" == "575" ]] && v575="${nv_vers[$i]}"
+  done
+  (( ++d_idx ))
+  drv_specs+=("580")
+  drv_descs+=("580${v580:+ ($v580)}")
+  printf '   %b[%d]%b %-21s %b(Pre-590 branch — no egl-wayland2 dep; highest glibc compatibility)%b\n' \
+    "$B" "$d_idx" "$R" "580${v580:+ ($v580)}" "$D" "$R"
+
+  (( ++d_idx ))
+  drv_specs+=("575")
+  drv_descs+=("575${v575:+ ($v575)}")
+  printf '   %b[%d]%b %-21s %b(Valve reference branch — matches SteamOS built-in repo series)%b\n' \
+    "$B" "$d_idx" "$R" "575${v575:+ ($v575)}" "$D" "$R"
+
+  (( ++d_idx ))
+  drv_specs+=("custom")
+  drv_descs+=("Custom")
+  printf '   %b[%d]%b Custom branch / version (e.g. 595, 580.105.08, 580.105.08-4)\n' "$B" "$d_idx" "$R"
+
+  while true; do
+    printf '\nSelect NVIDIA driver [1-%d] (default 1 = latest): ' "$d_idx"
+    read -r choice || exit 1
+    [[ -n "$choice" ]] || choice=1
+    if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= d_idx )); then
+      DRIVER_SPEC="${drv_specs[$((choice - 1))]}"
+      if [[ "$DRIVER_SPEC" == "custom" ]]; then
+        printf 'Enter driver branch or version prefix (e.g. 595 or 580.105.08): '
+        read -r DRIVER_SPEC || exit 1
+        if [[ "$DRIVER_SPEC" != latest && ! "$DRIVER_SPEC" =~ ^[0-9]+(\.[0-9]+)*(-[0-9]+)?$ ]]; then
+          warn "Invalid driver spec: '$DRIVER_SPEC'. Expected 'latest' or e.g. 580 / 580.105.08."
+          continue
+        fi
+      fi
+      break
+    fi
+    warn "Please enter a number between 1 and $d_idx."
+  done
+
+  # ---- Step 3: OS Update Mode & SteamOS Update Channel (Stable / Beta / Preview / Main)
+  printf '\n%b[Step 3/4] SteamOS Updates & Release Channel%b\n' "$C" "$R"
+  printf '\n   %b[1]%b Self-healing updates  %b[RECOMMENDED — Steam updates rebuild NVIDIA driver automatically]%b\n' "$B" "$R" "$G" "$R"
+  printf '   %b[2]%b Hold OS updates       %b(OS stays frozen; update manually via USB later)%b\n' "$B" "$R" "$D" "$R"
+  printf '   %b[3]%b Stock updates         %b(NOT recommended — an OS update will remove the NVIDIA driver!)%b\n' "$B" "$R" "$Y" "$R"
+  while true; do
+    printf '\nSelect update mode [1-3] (default 1): '
+    read -r choice || exit 1
+    [[ -n "$choice" ]] || choice=1
+    case "$choice" in
+      1) UPDATE_MODE=selfheal; break ;;
+      2) UPDATE_MODE=hold; break ;;
+      3) UPDATE_MODE=stock; break ;;
+      *) warn "Please enter 1, 2, or 3." ;;
+    esac
+  done
+
+  if [[ "$UPDATE_MODE" == "selfheal" && "$RAW_IMAGE_SELECTED" -eq 0 ]]; then
+    printf '\n  %bPre-configure SteamOS OS Update Channel (applied on first boot of installed SSD):%b\n' "$B" "$R"
+    printf '   %b[1]%b stable   %b[RECOMMENDED — Official stable SteamOS releases]%b\n' "$B" "$R" "$G" "$R"
+    printf '   %b[2]%b beta     %b(Early access to upcoming SteamOS releases, e.g. 3.9 Beta)%b\n' "$B" "$R" "$D" "$R"
+    printf '   %b[3]%b preview  %b(SteamOS Preview channel — newest features & kernels)%b\n' "$B" "$R" "$D" "$R"
+    printf '   %b[4]%b main     %b(Bleeding-edge Valve developer branch — experimental!)%b\n' "$B" "$R" "$Y" "$R"
+    while true; do
+      printf '\nSelect SteamOS update channel [1-4] (default 1 = stable): '
+      read -r choice || exit 1
+      [[ -n "$choice" ]] || choice=1
+      case "$choice" in
+        1) STEAMOS_CHANNEL=stable; break ;;
+        2) STEAMOS_CHANNEL=beta; break ;;
+        3) STEAMOS_CHANNEL=preview; break ;;
+        4) STEAMOS_CHANNEL=main; break ;;
+        *) warn "Please enter 1, 2, 3, or 4." ;;
+      esac
+    done
+  fi
+
+  # ---- Step 4: Additional Build Options
+  printf '\n%b[Step 4/4] Additional Build Options%b\n' "$C" "$R"
+  if (( ADD_INSTALLER )); then
+    printf '\n  %bRootfs-A/B partition size (for future driver & OS updates):%b\n' "$B" "$R"
+    printf '   %b[1]%b Stock 5 GiB             %b[RECOMMENDED — Valve default, zero partition-layout changes]%b\n' "$B" "$R" "$G" "$R"
+    printf '   %b[2]%b 8 GiB (--grow-rootfs)   %b(Extra headroom for driver updates / Preview channel; clean on fresh installs)%b\n' "$B" "$R" "$D" "$R"
+    printf '   %b[3]%b Custom size in MiB      %b(e.g. 10240 = 10 GiB)%b\n' "$B" "$R" "$D" "$R"
+    while true; do
+      printf '\nSelect rootfs size [1-3] (default 1): '
+      read -r choice || exit 1
+      [[ -n "$choice" ]] || choice=1
+      case "$choice" in
+        1) GROW_ROOTFS=0; break ;;
+        2) GROW_ROOTFS=1; TARGET_ROOT_MIB=8192; break ;;
+        3)
+          printf 'Enter rootfs size in MiB (minimum 5120, e.g. 10240): '
+          read -r TARGET_ROOT_MIB || exit 1
+          if [[ "$TARGET_ROOT_MIB" =~ ^[1-9][0-9]*$ ]] && (( TARGET_ROOT_MIB >= 5120 )); then
+            GROW_ROOTFS=1; break
+          fi
+          warn "Must be a plain integer >= 5120."
+          ;;
+        *) warn "Please enter 1, 2, or 3." ;;
+      esac
+    done
+  fi
+
+  printf '\nTrim CUDA/OpenCL/OptiX libraries to save ~350 MB? [y/N] (Recommended: N): '
+  read -r choice || exit 1
+  [[ "${choice,,}" == "y" || "${choice,,}" == "yes" ]] && TRIM_CUDA=1 || TRIM_CUDA=0
+
+  printf 'Disable pacman signature checks inside chroot? [y/N] (Recommended: N): '
+  read -r choice || exit 1
+  [[ "${choice,,}" == "y" || "${choice,,}" == "yes" ]] && SKIP_SIG=1 || SKIP_SIG=0
+
+  printf 'Offer to flash the finished image directly to a USB stick at the end? [Y/n]: '
+  read -r choice || exit 1
+  [[ "${choice,,}" == "n" || "${choice,,}" == "no" ]] && FLASH_USB=0 || FLASH_USB=1
+
+  # ---- Build Summary & Confirmation
+  printf '\n%b========================================================================%b\n' "$C" "$R"
+  printf '%b  Build Summary%b\n' "$B" "$R"
+  printf '%b========================================================================%b\n' "$C" "$R"
+  printf '  SteamOS Image:    %s\n' "$chosen_img_desc"
+  printf '  NVIDIA Driver:    %s\n' "$DRIVER_SPEC"
+  printf '  Update Mode:      %s\n' "$UPDATE_MODE"
+  printf '  SteamOS Channel:  %s\n' "$STEAMOS_CHANNEL"
+  printf '  USB SSD Picker:   %s\n' "$( (( ADD_INSTALLER )) && echo "Enabled (detailed SSD selector)" || echo "Disabled (--no-installer)" )"
+  printf '  Rootfs-A/B Size:  %s\n' "$( (( GROW_ROOTFS )) && echo "${TARGET_ROOT_MIB} MiB (--grow-rootfs)" || echo "Stock 5120 MiB (5 GiB)" )"
+  printf '  Trim CUDA:        %s\n' "$( (( TRIM_CUDA )) && echo "Yes" || echo "No" )"
+  printf '  Skip Sigcheck:    %s\n' "$( (( SKIP_SIG )) && echo "Yes" || echo "No" )"
+  printf '  Flash USB After:  %s\n' "$( (( FLASH_USB )) && echo "Yes (interactive USB-only picker)" || echo "No" )"
+  printf '%b========================================================================%b\n\n' "$C" "$R"
+
+  if (( ! ASSUME_YES )); then
+    printf 'Start download and build now? [Y/n]: '
+    read -r choice || exit 1
+    if [[ "${choice,,}" == "n" || "${choice,,}" == "no" ]]; then
+      log "Cancelled by user."
+      exit 0
+    fi
+  fi
+
+  case "$chosen_img_kind" in
+    recovery|preview_raw)
+      IMG="$(download_steamos_url "$chosen_img_val")"
+      ;;
+    local)
+      IMG="$(extract_image_if_needed "$chosen_img_val")"
+      ;;
+    custom)
+      if [[ "$chosen_img_val" =~ ^https?:// ]]; then
+        IMG="$(download_steamos_url "$chosen_img_val")"
+      else
+        [[ -f "$chosen_img_val" ]] || die "File not found: $chosen_img_val"
+        IMG="$(extract_image_if_needed "$chosen_img_val")"
+      fi
+      ;;
+  esac
+}
+
+# Validate required download/wizard tools early if needed
+for tool in curl python3 zstd; do
+  command -v "$tool" >/dev/null || die "Missing host tool: $tool"
+done
+
+if (( INTERACTIVE )); then
+  run_interactive_wizard
+elif [[ -n "$DOWNLOAD_SPEC" ]]; then
+  IMG="$(resolve_and_download_spec "$DOWNLOAD_SPEC")"
+fi
+
 [[ "$DRIVER_SPEC" == latest || "$DRIVER_SPEC" =~ ^[0-9]+(\.[0-9]+)*(-[0-9]+)?$ ]] \
   || die "--driver takes 'latest' or a version prefix like 580 / 580.105.08 / 580.105.08-4"
+[[ "$STEAMOS_CHANNEL" =~ ^(stable|beta|preview|main)$ ]] \
+  || die "--steamos-channel must be one of: stable, beta, preview, main"
 [[ "$TARGET_ROOT_MIB" =~ ^(0|[1-9][0-9]*)$ ]] \
   || die "--target-root-mib takes a plain number of MiB with no leading zero, e.g. 8192, 10240, 12288"
 (( TARGET_ROOT_MIB >= 5120 )) \
   || die "--target-root-mib must be at least 5120 (Valve's stock rootfs size) -- got $TARGET_ROOT_MIB"
 if [[ -z "$IMG" ]]; then
-  # No image given — look for exactly one clean repair image next to the script.
+  # No image given (non-interactive) — look for a single clean image next to the script.
   script_dir="$(dirname "$(realpath "$0")")"
-  mapfile -t candidates < <(find "$script_dir" -maxdepth 1 -name '*.img' ! -name '*-nvidia*.img' | sort)
+  mapfile -t candidates < <(find "$script_dir" -maxdepth 1 \
+    \( -name '*.img' -o -name '*.img.bz2' -o -name '*.img.zst' -o -name '*.img.zip' \) \
+    ! -name '*-nvidia*.img*' | sort)
   case ${#candidates[@]} in
-    0) die "No image given and no *.img found in $script_dir. Usage: $0 [options] <clean-oobe-repair.img>" ;;
+    0) die "No image given and no *.img found in $script_dir. Run with --interactive or --download latest, or pass <clean-oobe-repair.img>." ;;
     1) IMG="${candidates[0]}"; log "Auto-detected image: $IMG" ;;
-    *) die "Multiple images in $script_dir — pass one explicitly:$(printf '\n  %s' "${candidates[@]}")" ;;
+    *) die "Multiple images in $script_dir — pass one explicitly or run with --interactive:$(printf '\n  %s' "${candidates[@]}")" ;;
   esac
 fi
 [[ -f "$IMG" ]] || die "Image not found: $IMG"
+IMG="$(extract_image_if_needed "$IMG")"
 for tool in losetup blkid btrfs rsync curl depmod sed awk tar zstd pacman python3 readelf; do
   command -v "$tool" >/dev/null || die "Missing host tool: $tool"
 done
@@ -235,6 +913,17 @@ mount "$HOMEPART" "$HOMEMNT"
 if [[ "$(btrfs property get "$MNT" ro)" == "ro=true" ]]; then
   log "Clearing btrfs read-only property"
   btrfs property set "$MNT" ro false
+fi
+
+# Fail fast if the user requested the one-click USB installer on a non-repair image
+# (instead of discovering it 15-20 minutes later after compiling the NVIDIA driver).
+if [[ $ADD_INSTALLER -eq 1 && ! -f "$HOMEMNT/deck/tools/repair_device.sh" ]]; then
+  if (( RAW_IMAGE_SELECTED )); then
+    warn "No repair_device.sh in this pre-release image — switching to --no-installer (direct boot/flash image)."
+    ADD_INSTALLER=0
+  else
+    die "No repair_device.sh in image home — this is not a SteamOS recovery/repair image. Use '--download stable' for the one-click USB SSD installer, or pass '--no-installer' for a direct-boot patched image."
+  fi
 fi
 
 # ------------------------------------------------- discover image details
@@ -1850,6 +2539,62 @@ ICON
   chmod 440 "$MNT/etc/sudoers.d/zz-deck-nopasswd"
 fi
 
+# ------------------------------------------------ SteamOS update channel
+if [[ "$STEAMOS_CHANNEL" != "stable" ]]; then
+  if [[ "$UPDATE_MODE" != "selfheal" ]]; then
+    warn "--steamos-channel $STEAMOS_CHANNEL requested with UPDATE_MODE=$UPDATE_MODE (without self-healing updates, switching channels can remove the NVIDIA driver!)"
+  fi
+  log "Pre-configuring SteamOS OS update channel: $STEAMOS_CHANNEL (applied once on first boot of installed SSD)"
+  mkdir -p "$MNT/usr/lib/steamos-nvidia"
+  cat > "$MNT/usr/lib/steamos-nvidia/apply-channel.sh" <<CHEOF
+#!/bin/bash
+# One-shot first-boot hook installed by steamos-nvidia-installer.
+# Switches the installed SteamOS system's OS update channel to "$STEAMOS_CHANNEL".
+set -euo pipefail
+STAMP=/var/lib/steamos-nvidia-channel-applied
+LOG=/var/log/steamos-nvidia-channel.log
+CHANNEL="$STEAMOS_CHANNEL"
+
+# Never switch channel while booted from the live recovery USB itself.
+[[ -f /home/deck/tools/repair_device.sh ]] && exit 0
+[[ -f "\$STAMP" ]] && exit 0
+
+{
+  echo "\$(date -Is) [channel] Configuring SteamOS OS update channel: \$CHANNEL"
+  if command -v atomupd-manager >/dev/null 2>&1; then
+    atomupd-manager switch-branch "\$CHANNEL"
+  elif command -v steamos-select-branch >/dev/null 2>&1; then
+    steamos-select-branch "\$CHANNEL"
+  else
+    echo "\$(date -Is) [channel] Neither atomupd-manager nor steamos-select-branch found"
+    exit 1
+  fi
+  mkdir -p "\$(dirname "\$STAMP")"
+  printf '%s\n' "\$CHANNEL" > "\$STAMP"
+  echo "\$(date -Is) [channel] Channel switched to \$CHANNEL successfully"
+} >> "\$LOG" 2>&1
+CHEOF
+  chmod 755 "$MNT/usr/lib/steamos-nvidia/apply-channel.sh"
+
+  cat > "$MNT/etc/systemd/system/steamos-nvidia-channel.service" <<'UNITEOF'
+[Unit]
+Description=steamos-nvidia: apply pre-configured SteamOS update channel once
+After=network-online.target atomupd.service
+Wants=network-online.target
+ConditionPathExists=!/var/lib/steamos-nvidia-channel-applied
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/steamos-nvidia/apply-channel.sh
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+  mkdir -p "$MNT/etc/systemd/system/multi-user.target.wants"
+  ln -sfn "../steamos-nvidia-channel.service" \
+    "$MNT/etc/systemd/system/multi-user.target.wants/steamos-nvidia-channel.service"
+fi
+
 # ----------------------------------------------------------- sanity check
 log "Sanity checks"
 compgen -G "$MNT/usr/lib/modules/$KVER/updates/dkms/nvidia.ko*" >/dev/null || die "nvidia.ko missing from image"
@@ -1896,6 +2641,7 @@ $( case $UPDATE_MODE in
      hold)     echo "  Updates: OS updates HELD (atomupd + OOBE migration masked, CLIs stubbed)." ;;
      stock)    echo "  Updates: STOCK behaviour — an OS update will REMOVE the NVIDIA driver!" ;;
    esac )
+$( [[ "$STEAMOS_CHANNEL" != "stable" ]] && echo "  Channel: Pre-configured for SteamOS '$STEAMOS_CHANNEL' (applied on first boot of installed SSD)." )
 $( [[ $ADD_INSTALLER -eq 1 ]] && echo "  Install: boot the USB → double-click \"Install SteamOS (NVIDIA) to
            Hard Drive\" → pick disk → machine powers off → remove USB, boot." )
 
@@ -1903,3 +2649,114 @@ $( [[ $ADD_INSTALLER -eq 1 ]] && echo "  Install: boot the USB → double-click 
   Needs:   UEFI + Secure Boot off; RTX 20xx or newer (nvidia-open = Turing+).
   Cache:   $WORKDIR (speeds up reruns; safe to delete)
 EOF
+
+# ------------------------------------------------- optional USB flashing
+flash_output_to_usb() {
+  local img_file="$1"
+  local host_src host_disk
+  host_src="$(findmnt -no SOURCE / 2>/dev/null | head -1 || true)"
+  host_src="${host_src%%\[*}"
+  host_disk=""
+  if [[ -b "$host_src" ]]; then
+    local cur="$host_src" par
+    while par="$(lsblk -ndo PKNAME "$cur" 2>/dev/null | head -1)" && [[ -n "$par" ]]; do
+      cur="/dev/$par"
+    done
+    host_disk="$(basename "$cur")"
+  fi
+
+  local -a usb_devs=() usb_lines=()
+  mapfile -t usb_lines < <(python3 - "$host_disk" <<'PY' 2>/dev/null || true
+import json, subprocess, sys
+
+host_disk = sys.argv[1]
+raw = subprocess.check_output(
+    ["lsblk", "-J", "-b", "-o", "NAME,SIZE,MODEL,VENDOR,SERIAL,TRAN,RM,TYPE,FSTYPE,LABEL,MOUNTPOINT"],
+    text=True
+)
+data = json.loads(raw)
+
+def fmt_size(b):
+    b = int(b or 0)
+    if b <= 0: return "?"
+    bin_s = f"{b/1099511627776:.2f} TiB" if b >= 1099511627776 else f"{b/1073741824:.1f} GiB"
+    dec_s = f"{b/1000000000000:.1f} TB" if b >= 1000000000000 else f"{b/1000000000:.0f} GB"
+    return f"{dec_s} ({bin_s})"
+
+for d in data.get("blockdevices", []):
+    if d.get("type") != "disk":
+        continue
+    name = d.get("name") or ""
+    if not name or name == host_disk:
+        continue
+    tran = (d.get("tran") or "").lower()
+    rm = str(d.get("rm") or "").lower() in ("1", "true")
+    if tran != "usb" and not rm:
+        continue
+    vendor = (d.get("vendor") or "").strip()
+    model = (d.get("model") or "").strip()
+    full_model = model if (not vendor or model.lower().startswith(vendor.lower())) else f"{vendor} {model}"
+    serial = (d.get("serial") or "N/A").strip() or "N/A"
+    parts = []
+    for c in d.get("children", []) or []:
+        lbl = f'"{c["label"]}"' if c.get("label") else ""
+        fs = c.get("fstype") or "part"
+        mnt = f" [MOUNTED:{c['mountpoint']}]" if c.get("mountpoint") else ""
+        parts.append(f"{c.get('name','')}:{fs}{(' ' + lbl) if lbl else ''}{mnt}")
+    part_str = ", ".join(parts) if parts else "Empty / Unpartitioned"
+    print(f"/dev/{name}\t{fmt_size(d.get('size', 0))}\t{full_model or 'Unknown USB'}\t{serial}\t{part_str}")
+PY
+  )
+
+  printf '\n'
+  log "USB Flasher (only removable / USB drives are shown — internal SSDs are protected)"
+  if (( ${#usb_lines[@]} == 0 )); then
+    warn "No removable USB drives detected. Plug in a 16 GB+ USB stick and flash manually with:"
+    printf '  sudo dd if=%q of=/dev/sdX bs=4M status=progress conv=fsync\n' "$img_file"
+    return 0
+  fi
+
+  printf '\n  %-3s %-12s %-19s %-26s %-18s %s\n' "#" "Device" "Size" "Model" "Serial" "Current Partitions"
+  printf '  %-3s %-12s %-19s %-26s %-18s %s\n' "---" "------------" "-------------------" "--------------------------" "------------------" "-------------------------"
+  local idx=0 line dev sz mdl ser pts
+  for line in "${usb_lines[@]}"; do
+    IFS=$'\t' read -r dev sz mdl ser pts <<< "$line"
+    (( ++idx ))
+    usb_devs+=("$dev")
+    printf '  %-3d %-12s %-19s %-26.26s %-18.18s %s\n' "$idx" "$dev" "$sz" "$mdl" "$ser" "$pts"
+  done
+
+  local choice="" target_dev="" confirm=""
+  printf '\nEnter USB drive number [1-%d] to flash, or press Enter to skip: ' "$idx"
+  read -r choice || return 0
+  [[ -n "$choice" ]] || { log "Skipping USB flash."; return 0; }
+  if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > idx )); then
+    warn "Invalid selection — skipping USB flash."
+    return 0
+  fi
+
+  target_dev="${usb_devs[$((choice - 1))]}"
+  IFS=$'\t' read -r dev sz mdl ser pts <<< "${usb_lines[$((choice - 1))]}"
+  printf '\n  Target USB:  %s — %s — %s — S/N: %s\n' "$dev" "$mdl" "$sz" "$ser"
+  printf '  Partitions:  %s\n' "$pts"
+  printf '  WARNING: EVERYTHING ON %s WILL BE PERMANENTLY ERASED!\n' "$target_dev"
+  printf '  Type the device name (%s) to start flashing, or Enter to cancel: ' "$(basename "$target_dev")"
+  read -r confirm || return 0
+  if [[ "$confirm" != "$(basename "$target_dev")" ]]; then
+    log "USB flash cancelled."
+    return 0
+  fi
+
+  log "Unmounting any mounted partitions on $target_dev"
+  findmnt -rn -o TARGET,SOURCE | awk -v d="$target_dev" '$2 ~ "^"d {print $1}' \
+    | tac | while read -r mp; do umount "$mp" 2>/dev/null || true; done
+
+  log "Flashing $(basename "$img_file") → $target_dev (do NOT unplug)..."
+  dd if="$img_file" of="$target_dev" bs=4M status=progress conv=fsync
+  sync
+  log "USB stick $target_dev is ready! You can safely unplug it and boot your target PC."
+}
+
+if (( FLASH_USB )) && [[ -t 0 && -t 1 ]]; then
+  flash_output_to_usb "$OUT"
+fi
