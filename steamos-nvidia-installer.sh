@@ -9,7 +9,7 @@
 # permanent archive.archlinux.org URLs, and the on-device self-heal repatch
 # reuses those exact packages, so the installed system stays on one known
 # driver even across OS updates. Safety: NVIDIA's userspace
-# blobs target ancient glibc, and the Arch-compiled helpers the newer
+# blobs target ancient glibc, and the Arch-compiled helpers the newe
 # drivers need (egl-wayland2) are small — but the build still extracts every
 # downloaded package and verifies no binary needs a newer glibc than the
 # image ships (frozen SteamOS 3.8 = glibc 2.41; current Arch = 2.43, so
@@ -25,7 +25,7 @@
 # What it does, in one pass over one copy:
 #   1. Builds nvidia-open (DKMS) against the image's exact neptune kernel in
 #      a throwaway overlayfs chroot, using Valve's frozen Arch mirror — the
-#      toolchain/headers never enter the image. Copies only the driver
+#      toolchain/headers never enter the image. Copies only the drive
 #      payload (modules, nvidia-utils, lib32, egl-*, GSP firmware) into the
 #      rootfs and registers it in the pacman db.
 #   2. Blacklists nouveau + enables nvidia-drm KMS via modprobe.d AND the
@@ -71,7 +71,7 @@
 #                      Applied once on first boot of the installed SSD (keeps
 #                      the full USB SSD installer + self-healing NVIDIA updates).
 #   --driver SPEC      Which NVIDIA driver to install. "latest" (default) =
-#                      whatever current Arch ships. Otherwise a branch or
+#                      whatever current Arch ships. Otherwise a branch o
 #                      version prefix — 580, 580.105.08, 580.105.08-4 — and
 #                      the newest matching build is taken from the Arch
 #                      archive. SteamOS itself ships 575.x; nvidia-open
@@ -91,7 +91,7 @@
 #                      on existing 5 GiB installs, upgrade mode prompts before
 #                      growing in place.
 #   --stock-rootfs     Keep Valve's stock 5 GiB rootfs-A/B instead of 8 GiB.
-#   --grow-rootfs      Enable enlarged rootfs-A/B (now the default; kept for
+#   --grow-rootfs      Enable enlarged rootfs-A/B (now the default; kept fo
 #                      compatibility).
 #   --flash-usb        After building, interactively pick a removable USB stick
 #                      (never internal drives) and flash the image directly.
@@ -1165,7 +1165,7 @@ log "Built nvidia-open $NVIDIA_VER for $KVER"
 # Taken from the image's OWN frozen mirror (multilib-3.8.1x carries 1.10.0-1,
 # matching the 64-bit libxkbcommon already installed), so no current-Arch
 # library enters the image. Sits outside the resume branch above so a warm
-# --workdir predating this still picks it up; --needed makes it a no-op after
+# --workdir predating this still picks it up; --needed makes it a no-op afte
 # that. Joins the payload automatically via the pacman -Qq diff below.
 log "Installing lib32-libxkbcommon (missing dep of SteamOS's lib32-mangohud)"
 in_chroot "pacman --config $PACCONF -Sy" || warn "pacman -Sy failed — trying the cached db"
@@ -1173,7 +1173,7 @@ in_chroot "pacman --config $PACCONF -S $PACOPTS lib32-libxkbcommon" \
   || die "could not install lib32-libxkbcommon from the image's frozen mirror"
 
 # "Before" = the pristine image's own pacman db (read directly, host-side) —
-# NOT the chroot's, whose db carries installs cached in the overlay upper
+# NOT the chroot's, whose db carries installs cached in the overlay uppe
 # layer from previous runs and would make the diff come out empty.
 pacman -Qq --dbpath "$MNT/usr/lib/holo/pacmandb" | LC_ALL=C sort > "$WORKDIR/pkgs-before.txt"
 in_chroot "pacman -Qq" | LC_ALL=C sort > "$WORKDIR/pkgs-after.txt"
@@ -1226,7 +1226,7 @@ chroot "$MNT" ldconfig
 
 log "Writing modprobe config (blacklist nouveau, enable nvidia KMS)"
 cat > "$MNT/etc/modprobe.d/99-nvidia-patch.conf" <<'EOF'
-# Added by steamos-nvidia-installer
+# Added by steamos-nvidia-installe
 blacklist nouveau
 options nouveau modeset=0
 options nvidia-drm modeset=1 fbdev=1
@@ -1296,7 +1296,7 @@ if [[ $UPDATE_MODE == selfheal ]]; then
   # the slot's frozen repo, which is what the valve-driver variant does)
   cat > "$MNT/usr/lib/steamos-nvidia/driver.conf" <<EOF
 # Written by steamos-nvidia-installer at image build time.
-# repatch.sh installs the driver from these pinned URLs; to move to a newer
+# repatch.sh installs the driver from these pinned URLs; to move to a newe
 # driver later, rebuild the USB image with the latest script and reinstall
 # (or update this file by hand with matching-version package URLs).
 DRIVER_SPEC="$DRIVER_SPEC"
@@ -1308,7 +1308,7 @@ EOF
   # ---- on-device re-patch tool: rebuilds the driver inside the OTHER slot
   cat > "$MNT/usr/lib/steamos-nvidia/repatch.sh" <<'REPATCH'
 #!/bin/bash
-# steamos-nvidia repatch — rebuild + install the NVIDIA driver into another
+# steamos-nvidia repatch — rebuild + install the NVIDIA driver into anothe
 # partition set (normally "other", right after an OS update staged there).
 # Run as root. Idempotent: exits 0 immediately if the slot already has the
 # driver for its kernel. Logs to stdout (the update wrapper redirects).
@@ -1357,7 +1357,7 @@ fi
 
 # Valve's own updater re-images whichever partition set it lands on from
 # its own payload, which resets THAT slot's btrfs filesystem back to its
-# original ~5GiB size even when the underlying GPT partition is bigger
+# original ~5GiB size even when the underlying GPT partition is bigge
 # (grown by this installer's --target-root-mib, or by a USB repair).
 # Fixing it up here means every future OS update self-heals the size on
 # its own -- no separate Decky plugin required just to keep it correct.
@@ -1516,7 +1516,7 @@ REPATCH
   chmod 755 "$MNT/usr/lib/steamos-nvidia/repatch.sh"
 
   # ---- update wrapper: real update, then repatch the new slot.
-  # Kept as a plain file here; install-hooks.sh puts it over the updater
+  # Kept as a plain file here; install-hooks.sh puts it over the update
   # Steam actually runs (that moved between SteamOS releases, see there).
   cat > "$MNT/usr/lib/steamos-nvidia/update-wrapper" <<'WRAP'
 #!/bin/bash
@@ -1742,7 +1742,7 @@ chmod 755 "$ROOT$LIB/guard.sh"
 UNIT=steamos-nvidia-guard.service
 cat > "$ROOT/usr/lib/systemd/system/$UNIT" <<'EOF'
 [Unit]
-Description=steamos-nvidia: never boot an OS image without the NVIDIA driver
+Description=steamos-nvidia: never boot an OS image without the NVIDIA drive
 After=local-fs.target
 
 [Service]
@@ -1778,7 +1778,7 @@ if [[ -f "$MNT/etc/default/grub" ]]; then
   sed -i -E "s#^(GRUB_CMDLINE_LINUX_DEFAULT=\")#\1$CMDLINE_ADD #" "$MNT/etc/default/grub"
 fi
 
-# -------------------------------------------------- one-click installer
+# -------------------------------------------------- one-click installe
 if [[ $ADD_INSTALLER -eq 1 ]]; then
   TOOLS="$HOMEMNT/deck/tools"
   DESKTOP="$HOMEMNT/deck/Desktop"
@@ -1807,23 +1807,346 @@ if [[ $ADD_INSTALLER -eq 1 ]]; then
 
   # Enlarge rootfs-A/B to 8 GiB (8192 MiB) by default — Valve's stock 5 GiB
   # often runs out of space on NVIDIA driver/OS updates. Pass --stock-rootfs
-  # to leave PART_SIZE_ROOT at 5120 untouched. When patch_grow_rootfs.sh is
-  # present (git clone), both fresh installs AND optional in-place upgrade
-  # growth are wired up; in a single-file curl download, we still patch fresh
-  # installs cleanly inline so 8 GiB works out of the box.
-  if (( GROW_ROOTFS )); then
-    if [[ -f "$SCRIPT_DIR/patch_grow_rootfs.sh" ]]; then
-      source "$SCRIPT_DIR/patch_grow_rootfs.sh"
-      patch_grow_rootfs
+  # to leave PART_SIZE_ROOT at 5120 untouched. Both fresh-install sizing AND
+  # the in-place "system" upgrade relocation helper (previously in separate
+  # patch_grow_rootfs.sh + grow_rootfs.fn.sh files) are embedded inline so a
+  # single-file download has 100% of all features.
+  patch_grow_rootfs() {
+    log "Patching repair_device.sh for ${TARGET_ROOT_MIB} MiB rootfs-A/B"
+    sed -i -e "s|^PART_SIZE_ROOT=\"5120\"|PART_SIZE_ROOT=\"${TARGET_ROOT_MIB}\"|" "$TOOLS/repair_device.sh"
+    grep -q "PART_SIZE_ROOT=\"${TARGET_ROOT_MIB}\"" "$TOOLS/repair_device.sh" || die "rootfs partition-size patch failed"
+
+    # btrfs doesn't auto-grow into a larger block device after a raw dd clone
+    # (the filesystem stays the source's original size) — grow it to fill
+    # rootfs-A/B now that the partition itself is bigger.
+    # mktemp -d -p /run rather than the bare (/tmp-default) form: this runs
+    # between Valve's fsfreeze -f / and its matching unfreeze, and /run is a
+    # tmpfs regardless of what /tmp happens to be mounted as on a given image.
+    sed -i -e '/^imageroot()$/,/^}$/{s|^  cmd btrfs check "$newroot"$|&\n  local mnt; mnt="$(mktemp -d -p /run)"\n  cmd mount "$newroot" "$mnt"\n  cmd btrfs filesystem resize max "$mnt"\n  cmd umount "$mnt"\n  rmdir -- "$mnt"|}' \
+      "$TOOLS/repair_device.sh"
+    grep -q 'btrfs filesystem resize max' "$TOOLS/repair_device.sh" || die "rootfs grow patch failed"
+
+    # Also offer the grow on a "system" repair (existing 5 GiB install,
+    # games/home preserved) — physically relocates home's data forward with
+    # per-chunk SHA-256 verification and resume state (prompts Grow now/Skip).
+    cat > "$TOOLS/.grow_rootfs.fn" <<'GROW_ROOTFS_FN'
+# Grow rootfs-A/B on an existing installation by physically relocating the
+# home partition's data forward, then reclaiming the space it vacates.
+# Runs from the live USB, before the OS is imaged, against the target
+# disk's UNMOUNTED partitions only.
+#
+# Why a physical relocation at all: resize2fs only ever changes a
+# filesystem's END — it never moves its START. So shrinking home and then
+# just rewriting the partition table to say home "starts later" does NOT
+# make that true; the real data stays exactly where it physically was, and
+# the table would point at empty space while var-A/B/rootfs-B's new,
+# bigger ranges silently overlap home's real (untouched) data. Growing
+# rootfs-A/B safely therefore requires physically relocating home's data
+# forward, byte for byte — the same thing GParted does internally for a
+# "move" (not just "resize"). This does that:
+#   1. benchmark a real read off this disk and use it to give the user an
+#      actual time estimate before asking for confirmation
+#   2. verify the current partition layout matches what the eventual table
+#      rewrite assumes (rootfs-A/B, var-A/B, home contiguous, in that
+#      order, 1MiB-aligned) — refuse before touching anything if not
+#   3. shrink+fsck home (offline resize2fs, verified against its actual
+#      minimum size so real files can't be truncated)
+#   4. physically copy the shrunk range forward by the exact shift amount,
+#      in chunks equal to that shift, HIGH-TO-LOW — the only order that's
+#      memmove-safe on overlapping ranges without needing anything fancie
+#      than dd
+#   5. checksum every chunk immediately before/after moving it — abort
+#      before ever touching the partition table on any mismatch
+#   6. fsck the relocated filesystem at its new physical offset,
+#      independent of the (still old, still correct) partition table
+#   7. only now rewrite the partition table, read it back to confirm home
+#      actually landed where the relocated data was written, then fsck
+#      once more through the normal device path to confirm table and data
+#      agree
+_grow_root_slot()
+{
+  local slot_dev="$1" slot_mnt part_bytes fs_bytes
+  slot_mnt="$(mktemp -d)"
+  if ! cmd mount "$slot_dev" "$slot_mnt"; then
+    ewarn "Could not mount $slot_dev to grow its filesystem -- skipping (best-effort enlargement, not worth aborting the repair over)"
+    rmdir -- "$slot_mnt"
+    return 0
+  fi
+  if ! cmd btrfs filesystem resize max "$slot_mnt"; then
+    ewarn "btrfs resize failed on $slot_dev -- skipping (best-effort enlargement, not worth aborting the repair over)"
+    cmd umount "$slot_mnt"
+    rmdir -- "$slot_mnt"
+    return 0
+  fi
+  part_bytes="$(blockdev --getsize64 "$slot_dev")"
+  fs_bytes="$(df -B1 --output=size "$slot_mnt" | tail -1 | tr -d ' ')"
+  if (( fs_bytes < part_bytes - 16777216 )); then
+    ewarn "btrfs on $slot_dev is only ${fs_bytes} bytes after resize, but its partition is ${part_bytes} bytes -- the grow did not fully take effect (continuing anyway; retry from the running system with 'btrfs filesystem resize max /' once booted into this slot)"
+  fi
+  cmd umount "$slot_mnt"
+  rmdir -- "$slot_mnt"
+}
+
+_assert_relocation_layout()
+{
+  local ss="$1" cur_root_mib="$2" target_mib="$3" var_mib="$4" home_start_mib="$5" shift_mib="$6"
+  (( ss > 0 && 1048576 % ss == 0 )) \
+    || die "Disk sector size ($ss) does not evenly divide 1MiB -- refusing to verify partition layout"
+  local mib_sectors=$(( 1048576 / ss ))
+
+  local -a partnums=("$FS_ROOT_A" "$FS_ROOT_B" "$FS_VAR_A" "$FS_VAR_B" "$FS_HOME")
+  local -a expect_mib=("$cur_root_mib" "$cur_root_mib" "$var_mib" "$var_mib")
+  local idx=0 partnum info first last start_mib end_mib prev_end_mib="" root_a_start_mib="" home_start_mib_read=""
+  for partnum in "${partnums[@]}"; do
+    info="$(sgdisk -i "$partnum" "$DISK")"
+    first="$(awk '/^First sector:/{print $3}' <<<"$info")"
+    last="$(awk '/^Last sector:/{print $3}' <<<"$info")"
+    [[ "$first" =~ ^[0-9]+$ && "$last" =~ ^[0-9]+$ ]] \
+      || die "Could not read partition $partnum's sectors -- refusing to grow rootfs (unexpected disk layout)"
+    (( first % mib_sectors == 0 )) \
+      || die "Partition $partnum does not start on a 1MiB boundary -- refusing to grow rootfs (unexpected disk layout)"
+    start_mib=$(( first / mib_sectors ))
+    if (( idx == 0 )); then
+      root_a_start_mib=$start_mib
     else
-      log "Setting fresh-install rootfs-A/B size to ${TARGET_ROOT_MIB} MiB (standalone mode)"
-      sed -i -e "s|^PART_SIZE_ROOT=\"5120\"|PART_SIZE_ROOT=\"${TARGET_ROOT_MIB}\"|" "$TOOLS/repair_device.sh"
-      grep -q "PART_SIZE_ROOT=\"${TARGET_ROOT_MIB}\"" "$TOOLS/repair_device.sh" || die "rootfs partition-size patch failed"
-      sed -i -e '/^imageroot()$/,/^}$/{s|^  cmd btrfs check "$newroot"$|&\n  local mnt; mnt="$(mktemp -d -p /run)"\n  cmd mount "$newroot" "$mnt"\n  cmd btrfs filesystem resize max "$mnt"\n  cmd umount "$mnt"\n  rmdir -- "$mnt"|}' \
-        "$TOOLS/repair_device.sh"
-      grep -q 'btrfs filesystem resize max' "$TOOLS/repair_device.sh" || die "rootfs grow patch failed"
-      warn "patch_grow_rootfs.sh not found next to this script (curl-only download?) — 8 GiB applies to fresh installs; clone the full repo if you also want in-place grow on existing 5 GiB installs"
+      (( start_mib == prev_end_mib )) \
+        || die "Partition $partnum does not immediately follow the previous partition (expected rootfs-A, rootfs-B, var-A, var-B, home contiguous in that order) -- refusing to grow rootfs (unexpected disk layout)"
     fi
+    if (( idx == 4 )); then
+      home_start_mib_read=$start_mib
+    else
+      (( (last + 1) % mib_sectors == 0 )) \
+        || die "Partition $partnum does not end on a 1MiB boundary -- refusing to grow rootfs (unexpected disk layout)"
+      end_mib=$(( (last + 1) / mib_sectors ))
+      (( end_mib - start_mib == expect_mib[idx] )) \
+        || die "Partition $partnum is $(( end_mib - start_mib ))MiB, expected ${expect_mib[idx]}MiB -- refusing to grow rootfs (unexpected disk layout)"
+      prev_end_mib=$end_mib
+    fi
+    (( ++idx ))
+  done
+
+  (( home_start_mib_read == home_start_mib )) \
+    || die "Current home start (${home_start_mib_read}MiB) does not match what was read earlier (${home_start_mib}MiB) -- refusing to grow rootfs (disk changed mid-run?)"
+
+  local expected_new_home_start_mib=$(( root_a_start_mib + 2 * target_mib + 2 * var_mib ))
+  (( expected_new_home_start_mib == home_start_mib + shift_mib )) \
+    || die "Post-resize home offset would be ${expected_new_home_start_mib}MiB, but the relocated data is being placed at $(( home_start_mib + shift_mib ))MiB -- refusing to rewrite the partition table (unexpected disk layout)"
+}
+
+_resume_state_file()
+{
+  local self_di
+  self_dir="$(dirname "$(readlink -f "$0")")"
+  echo "$self_dir/.grow_rootfs.resume"
+}
+
+_resume_state_read()
+{
+  local disk_guid="$1" home_start_mib="$2" shift_mib="$3" n_chunks="$4"
+  local f; f="$(_resume_state_file)"
+  [[ -f "$f" ]] || return 0
+
+  local DISK_GUID="" HOME_START_MIB="" SHIFT_MIB="" N_CHUNKS="" NEXT_I=""
+  # shellcheck disable=SC1090
+  source "$f"
+
+  if [[ "$DISK_GUID" != "$disk_guid" || "$HOME_START_MIB" != "$home_start_mib" \
+        || "$SHIFT_MIB" != "$shift_mib" || "$N_CHUNKS" != "$n_chunks" ]]; then
+    die "Found a rootfs-grow resume record ($f) that doesn't match this disk/geometry -- refusing to guess (recorded: disk ${DISK_GUID:-?}, home_start ${HOME_START_MIB:-?}MiB, shift ${SHIFT_MIB:-?}MiB, chunks ${N_CHUNKS:-?}; current: disk $disk_guid, home_start ${home_start_mib}MiB, shift ${shift_mib}MiB, chunks $n_chunks). Remove it manually only if you are certain no relocation from a previous run is in progress on this disk."
+  fi
+  [[ "$NEXT_I" =~ ^-?[0-9]+$ ]] \
+    || die "Resume record $f has a corrupt NEXT_I value -- refusing to guess. Remove it manually only if certain no relocation is in progress on this disk."
+  echo "$NEXT_I"
+}
+
+_resume_state_write()
+{
+  local disk_guid="$1" home_start_mib="$2" shift_mib="$3" n_chunks="$4" next_i="$5"
+  local f; f="$(_resume_state_file)"
+  {
+    printf 'DISK_GUID=%q\n' "$disk_guid"
+    printf 'HOME_START_MIB=%q\n' "$home_start_mib"
+    printf 'SHIFT_MIB=%q\n' "$shift_mib"
+    printf 'N_CHUNKS=%q\n' "$n_chunks"
+    printf 'NEXT_I=%q\n' "$next_i"
+  } > "$f.tmp"
+  sync -- "$f.tmp" 2>/dev/null || sync
+  mv -f "$f.tmp" "$f"
+  sync -- "$(dirname "$f")" 2>/dev/null || sync
+}
+
+_resume_state_clear()
+{
+  local f; f="$(_resume_state_file)"
+  rm -f -- "$f" "$f.tmp"
+}
+
+maybe_grow_rootfs()
+{
+  local target_mib=8192
+  local var_mib="$PART_SIZE_VAR"
+  local root_a root_b home_dev cur_root_mib delta_mib shift_mib
+  root_a="$(diskpart "$FS_ROOT_A")"
+  root_b="$(diskpart "$FS_ROOT_B")"
+  home_dev="$(diskpart "$FS_HOME")"
+
+  local slot_dev
+  for slot_dev in "$root_a" "$root_b"; do
+    _grow_root_slot "$slot_dev"
+  done
+
+  cur_root_mib=$(( $(blockdev --getsize64 "$root_a") / 1048576 ))
+  if (( cur_root_mib >= target_mib )); then
+    _resume_state_clea
+    return 0
+  fi
+  delta_mib=$(( target_mib - cur_root_mib ))
+  shift_mib=$(( delta_mib * 2 ))
+
+  local disk_sector_size home_start_sector home_start_mib home_part_mib new_home_mib
+  disk_sector_size="$(blockdev --getss "$DISK")"
+  home_start_sector="$(sgdisk -i "$FS_HOME" "$DISK" | awk '/^First sector:/{print $3}')"
+  [[ -n "$home_start_sector" ]] || die "Could not read home partition's current start sector -- aborting resize for safety"
+  home_start_mib=$(( home_start_sector * disk_sector_size / 1048576 ))
+  home_part_mib=$(( $(blockdev --getsize64 "$home_dev") / 1048576 ))
+  new_home_mib=$(( home_part_mib - shift_mib ))
+
+  local chunk_mib=$shift_mib n_chunks
+  n_chunks=$(( (new_home_mib + chunk_mib - 1) / chunk_mib ))
+
+  local disk_guid
+  disk_guid="$(sgdisk -p "$DISK" | awk '/^Disk identifier/{print $4}')"
+  [[ -n "$disk_guid" ]] || die "Could not read this disk's GUID -- aborting resize for safety"
+
+  _assert_relocation_layout "$disk_sector_size" "$cur_root_mib" "$target_mib" "$var_mib" "$home_start_mib" "$shift_mib"
+
+  local resume_i=""
+  resume_i="$(_resume_state_read "$disk_guid" "$home_start_mib" "$shift_mib" "$n_chunks")" \
+    || die "Aborting: rootfs-grow resume record check failed (see message above) -- a die() inside a command substitution only kills that subshell, so this second die is what actually stops the run."
+
+  local start_i
+  if [[ -n "$resume_i" ]]; then
+    start_i=$resume_i
+    if (( start_i >= 0 )); then
+      estat "Resuming an interrupted rootfs grow at chunk $(( n_chunks - start_i ))/$n_chunks"
+    else
+      estat "Resuming an interrupted rootfs grow (data copy already completed; verifying before committing the partition table)"
+    fi
+  else
+    local bench_mib=512 bench_start bench_end bench_secs read_mib_s eta_secs eta_txt
+    (( bench_mib > new_home_mib )) && bench_mib=$new_home_mib
+    (( bench_mib < 8 )) && bench_mib=8
+    bench_start="$(date +%s.%N)"
+    dd if="$DISK" bs=1M skip="$home_start_mib" count="$bench_mib" of=/dev/null status=none 2>/dev/null
+    bench_end="$(date +%s.%N)"
+    bench_secs="$(awk -v a="$bench_start" -v b="$bench_end" 'BEGIN{d=b-a; if (d<0.05) d=0.05; print d}')"
+    read_mib_s="$(awk -v m="$bench_mib" -v s="$bench_secs" 'BEGIN{printf "%.0f", m/s}')"
+    (( read_mib_s > 0 )) || read_mib_s=50
+    eta_secs=$(( new_home_mib * 4 / read_mib_s ))
+    eta_txt="$(awk -v s="$eta_secs" 'BEGIN{ if (s<90) printf "~%d seconds", s; else printf "~%d minutes", int((s+30)/60) }')"
+
+    if ! zenity --title "Enlarge system partitions?" --question --no-wrap --ok-label "Grow now" --cancel-label "Skip" --text "Your SteamOS system partitions are ${cur_root_mib}MiB (Valve's stock size).\nThis is often too small for NVIDIA driver updates (\"No space left on device\").\n\nThis repair can grow them to ${target_mib}MiB each by physically relocating ${new_home_mib}MiB of your home partition's data. This copies and checksum-verifies real data.\n\nEstimated time: ${eta_txt} (measured against this disk just now -- actual time may vary). Nothing else changes unless every chunk verifies correctly.\n\nChoose \"Grow now\" to do this, or \"Skip\" to repair with the current sizes."; then
+      ewarn "Skipping partition resize; repairing with existing partition sizes."
+      return 0
+    fi
+
+    estat "Verifying home partition location before any changes"
+    cmd blkid -o value -s TYPE "$home_dev" | grep -qx ext4 || die "home partition is not ext4 where expected -- aborting resize for safety"
+
+    estat "Checking home partition before resize"
+    cmd e2fsck -f -y "$home_dev" || die "home partition failed fsck -- aborting resize for safety"
+
+    local block_size min_blocks min_mib
+    block_size="$(dumpe2fs -h "$home_dev" 2>/dev/null | awk -F: '/Block size/{gsub(/ /,"",$2); print $2}')"
+    [[ "$block_size" =~ ^[0-9]+$ ]] \
+      || die "Could not determine home's block size (unexpected dumpe2fs -h output) -- aborting resize for safety"
+    min_blocks="$(resize2fs -P "$home_dev" 2>&1 | tail -1 | grep -oE '[0-9]+$' || true)"
+    [[ "$min_blocks" =~ ^[0-9]+$ ]] \
+      || die "Could not determine home's minimum resize2fs size (unexpected resize2fs -P output) -- aborting resize for safety"
+    min_mib=$(( min_blocks * block_size / 1048576 ))
+    if (( new_home_mib < min_mib + 2048 )); then
+      eerr "Not enough free space on home to grow system partitions safely -- skipping resize."
+      return 0
+    fi
+
+    estat "Shrinking home filesystem to make room (${new_home_mib}MiB)"
+    cmd resize2fs "$home_dev" "${new_home_mib}M" || die "home filesystem resize failed -- aborting"
+    cmd e2fsck -f -y "$home_dev" || die "home partition failed fsck after shrink -- aborting"
+
+    start_i=$(( n_chunks - 1 ))
+  fi
+
+  _resume_state_write "$disk_guid" "$home_start_mib" "$shift_mib" "$n_chunks" "$start_i"
+
+  estat "Relocating home data ${shift_mib}MiB forward (copies ${new_home_mib}MiB, this takes a while)"
+  local i this_start this_size src_off dst_off src_sum dst_sum
+  for (( i = start_i; i >= 0; i-- )); do
+    this_start=$(( i * chunk_mib ))
+    this_size=$(( new_home_mib - this_start )); (( this_size > chunk_mib )) && this_size=$chunk_mib
+    src_off=$(( home_start_mib + this_start ))
+    dst_off=$(( home_start_mib + shift_mib + this_start ))
+    estat "  relocating chunk $(( n_chunks - i ))/$n_chunks (${this_size}MiB)"
+    src_sum="$(dd if="$DISK" bs=1M skip="$src_off" count="$this_size" status=none | sha256sum | awk '{print $1}')"
+    cmd dd if="$DISK" of="$DISK" bs=1M skip="$src_off" seek="$dst_off" count="$this_size" conv=notrunc,fsync status=none \
+      || die "Data relocation failed on chunk $(( n_chunks - i ))/$n_chunks -- aborting before touching the partition table. Re-run this repair to resume safely from this chunk (nothing before it will be redone; do NOT retry by any other means, a blind top-of-loop retry is not safe past the first chunk)."
+    dst_sum="$(dd if="$DISK" bs=1M skip="$dst_off" count="$this_size" status=none | sha256sum | awk '{print $1}')"
+    [[ "$src_sum" == "$dst_sum" ]] \
+      || die "Checksum mismatch after relocating chunk $(( n_chunks - i ))/$n_chunks -- aborting before touching the partition table. Re-run this repair to resume safely from this chunk (nothing before it will be redone; do NOT retry by any other means, a blind top-of-loop retry is not safe past the first chunk)."
+    _resume_state_write "$disk_guid" "$home_start_mib" "$shift_mib" "$n_chunks" "$(( i - 1 ))"
+  done
+
+  estat "Verifying relocated home filesystem before committing the new partition table"
+  local new_home_ld relocated_ok=1
+  new_home_ld="$(losetup -f --show --read-only --offset $(( (home_start_mib + shift_mib) * 1048576 )) --sizelimit $(( new_home_mib * 1048576 )) "$DISK")" \
+    || die "Could not set up a loop device to verify the relocated home filesystem -- aborting before touching the partition table (the relocated data itself is unaffected; re-run this repair to retry)"
+  blkid -o value -s TYPE "$new_home_ld" | grep -qx ext4 || relocated_ok=0
+  e2fsck -f -n "$new_home_ld" >/dev/null 2>&1 || relocated_ok=0
+  cmd losetup -d "$new_home_ld"
+  [[ $relocated_ok = 1 ]] || die "Relocated home filesystem failed verification -- refusing to rewrite the partition table (the relocated data itself is unaffected; investigate before re-running)"
+
+  estat "Rewriting partition table: growing rootfs-A/B, repositioning var-A/B and home to match the relocated data"
+  cmd sgdisk --delete=$FS_ROOT_A --delete=$FS_ROOT_B --delete=$FS_VAR_A --delete=$FS_VAR_B --delete=$FS_HOME "$DISK"
+  cmd sgdisk --new=$FS_ROOT_A:0:+${target_mib}MiB --typecode=$FS_ROOT_A:4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709 --change-name=$FS_ROOT_A:rootfs-A --new=$FS_ROOT_B:0:+${target_mib}MiB --typecode=$FS_ROOT_B:4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709 --change-name=$FS_ROOT_B:rootfs-B --new=$FS_VAR_A:0:+${var_mib}MiB --typecode=$FS_VAR_A:4D21B016-B534-45C2-A9FB-5C16E091FD2D --change-name=$FS_VAR_A:var-A --new=$FS_VAR_B:0:+${var_mib}MiB --typecode=$FS_VAR_B:4D21B016-B534-45C2-A9FB-5C16E091FD2D --change-name=$FS_VAR_B:var-B --new=$FS_HOME:0:0 --typecode=$FS_HOME:933AC7E1-2EB4-4F13-B844-0E14E2AEF915 --change-name=$FS_HOME:home "$DISK"
+  cmd partprobe "$DISK" || cmd blockdev --rereadpt "$DISK"
+
+  estat "Confirming the kernel picked up the rewritten table"
+  (( $(blockdev --getsize64 "$root_a") == target_mib * 1048576 )) \
+    || die "Kernel still reports the old partition size after partprobe -- refusing to continue (reboot and re-run this repair)"
+
+  estat "Confirming the rewritten table landed where expected"
+  local new_home_start_sector new_home_start_mib
+  new_home_start_sector="$(sgdisk -i "$FS_HOME" "$DISK" | awk '/^First sector:/{print $3}')"
+  [[ "$new_home_start_sector" =~ ^[0-9]+$ ]] \
+    || die "Could not read home partition's start sector after the table rewrite -- system is in an inconsistent state, do not proceed, seek manual recovery"
+  new_home_start_mib=$(( new_home_start_sector * disk_sector_size / 1048576 ))
+  (( new_home_start_mib == home_start_mib + shift_mib )) \
+    || die "Home now starts at ${new_home_start_mib}MiB, expected $(( home_start_mib + shift_mib ))MiB -- the rewritten table does not match where the relocated data actually is; system is in an inconsistent state, do not proceed, seek manual recovery"
+
+  _resume_state_clea
+
+  estat "Final verification of home through the updated partition table"
+  cmd e2fsck -f -y "$home_dev" || die "home failed final verification after the partition table update -- system is in an inconsistent state, do not proceed, seek manual recovery"
+
+  estat "Growing home filesystem to fill its (still large) partition"
+  cmd resize2fs "$home_dev"
+}
+GROW_ROOTFS_FN
+
+    sed -i -e "s|^  local target_mib=8192\$|  local target_mib=${TARGET_ROOT_MIB}|" "$TOOLS/.grow_rootfs.fn"
+    grep -q "local target_mib=${TARGET_ROOT_MIB}\$" "$TOOLS/.grow_rootfs.fn" || die "rootfs grow target-size patch failed"
+    sed -i '/^  rmdir -- "$mnt"$/,/^}$/{
+/^}$/r '"$TOOLS"'/.grow_rootfs.fn
+}' "$TOOLS/repair_device.sh"
+    rm -f "$TOOLS/.grow_rootfs.fn"
+    grep -q '^maybe_grow_rootfs()$' "$TOOLS/repair_device.sh" || die "rootfs grow-function patch failed"
+
+    sed -i 's|^    verifypart "$(diskpart $FS_HOME)" ext4 home$|&\n  if [[ $writeOS = 1 ]]; then\n    maybe_grow_rootfs\n  fi|' \
+      "$TOOLS/repair_device.sh"
+    grep -q 'maybe_grow_rootfs$' "$TOOLS/repair_device.sh" || die "rootfs grow call-site patch failed"
+  }
+
+  if (( GROW_ROOTFS )); then
+    patch_grow_rootfs
   fi
   bash -n "$TOOLS/repair_device.sh" || die "patched repair_device.sh has a syntax error"
 
@@ -2645,7 +2968,7 @@ flash_output_to_usb() {
   host_src="${host_src%%\[*}"
   host_disk=""
   if [[ -b "$host_src" ]]; then
-    local cur="$host_src" par
+    local cur="$host_src" pa
     while par="$(lsblk -ndo PKNAME "$cur" 2>/dev/null | head -1)" && [[ -n "$par" ]]; do
       cur="/dev/$par"
     done

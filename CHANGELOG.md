@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to `steamos-nvidia-installer` are documented in this file.
+
+## [Unreleased]
+
+### Added
+- **Interactive setup wizard (`-i` / `--interactive`, auto-starts with no arguments on a TTY):**
+  - Live discovery and automatic resumable download/decompression (`.img.bz2`, `.img.zst`, `.img.zip`) of official SteamOS Recovery/Repair images from `steamdeck-images.steamos.cloud/recovery/` (with the latest OOBE recovery image highlighted as recommended) as well as recent SteamOS Beta/Preview raw `.img.zst` builds from `steamdeck-images.steamos.cloud/steamdeck/`.
+  - Live Arch Linux & Arch Archive lookup of `nvidia-open` driver branches (`latest`, previous production fallback branches, `580`, `575`, or custom version prefix) with clear recommendations.
+  - Optional pre-configuration of the SteamOS OS update channel (`--steamos-channel stable|beta|preview|main`), applied once on first boot of the installed SSD via `atomupd-manager switch-branch` (or `steamos-select-branch`), allowing Preview/Beta/Main tracking while keeping the full one-click USB SSD installer and self-healing NVIDIA driver updates.
+  - Non-interactive CLI automation flags: `--download [SPEC]`, `--download-dir DIR`, `--steamos-channel CH`, `--flash-usb`, `-y`/`--yes`.
+- **Detailed, confusion-proof target SSD selector (`select_disk.sh`):**
+  - Replaces the minimal single-column disk list with a wide multi-column `zenity --list --radiolist` showing **Device**, **Drive Type** (NVMe SSD / SATA SSD / HDD / USB External), **Size** in both decimal and binary units (e.g. `2 TB (1.82 TiB)`), **Model**, **Serial Number** (preventing confusion between identical SSD models), and **Detected Content / Partitions** (Windows, Linux OS, SteamOS, LUKS, volume labels, `[MOUNTED]`, or Empty).
+  - Sorts internal SSDs first (NVMe → SATA → other SSD → HDD → USB/External) and robustly excludes the live USB boot disk (resolving btrfs subvolume paths and parent block devices).
+  - Adds a detailed **verification screen** with full hardware metadata (PCIe/M.2 slot path & link speed/width, SATA path, `/dev/disk/by-id`, firmware, partition table) and a complete per-partition listing, with `--default-cancel` and a **Back — Choose Another Drive** loop.
+  - Adds an extra **Final Safety Check** confirmation dialog in fresh-install (`all`) mode whenever the chosen drive contains existing partitions/OS data or is an external/USB drive.
+  - Hooks into `repair_device.sh` when `STEAMOS_TARGET_DISK` is unset so direct invocations (e.g. via Valve's stock recovery icons or terminal) also launch the SSD selector instead of silently defaulting to `/dev/nvme0n1`.
+  - Includes an interactive terminal fallback when no GUI display (`zenity`) is available.
+- **Optional USB-only flasher (`--flash-usb`):**
+  - After building the output image, interactively lists only removable/USB drives (hiding internal drives and the host OS disk) with size, model, serial number, and current partitions, requiring exact device-name confirmation before unmounting and writing with `dd`.
+- **Early non-repair image check:**
+  - Fails fast (or automatically switches to `--no-installer` for selected raw Beta/Preview `.img.zst` builds) right after mounting the image instead of after 15–20 minutes of DKMS compilation.
+
+### Changed
+- **Single self-contained script:** Consolidated `patch_grow_rootfs.sh` and `grow_rootfs.fn.sh` directly into `steamos-nvidia-installer.sh` so single-file `curl` downloads include 100% of features (including both fresh-install and in-place upgrade rootfs resizing) with no missing companion-file warnings.
+- **8 GiB `rootfs-A/B` enabled by default:** Sets `GROW_ROOTFS=1` and `TARGET_ROOT_MIB=8192` out of the box so fresh NVIDIA SteamOS installations avoid running out of space during driver and OS updates (added `--stock-rootfs` to opt back into Valve's stock 5 GiB layout).
+- **Updated `README.md`** to document the single-script setup, interactive wizard, automatic SteamOS/Preview downloads, detailed SSD picker, 8 GiB default rootfs, and USB flasher.
+
+### Removed
+- Removed `patch_grow_rootfs.sh` and `grow_rootfs.fn.sh` (merged into `steamos-nvidia-installer.sh`).
+- Removed `--trim-cuda` so the full NVIDIA driver payload (including CUDA, OpenCL, NVVM, and OptiX) is always installed.

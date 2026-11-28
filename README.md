@@ -1,4 +1,4 @@
-# steamos-nvidia-installer
+# steamos-nvidia-installe
 
 **Install real SteamOS on any PC with an NVIDIA RTX graphics card.**
 
@@ -12,7 +12,7 @@ updates, so updating from inside Steam keeps working afterwards.
 Everything is built from the official image on your own machine. Nothing
 from Valve is redistributed here.
 
-> Independent hobby project — **not affiliated with or endorsed by Valve or
+> Independent hobby project — **not affiliated with or endorsed by Valve o
 > NVIDIA.** See [LICENSE](LICENSE).
 
 ---
@@ -37,19 +37,21 @@ from Valve is redistributed here.
 
 ## Step 0 — Get this script
 
-Clone this fork (based on [28allday/steamos-nvidia-installer](https://github.com/28allday/steamos-nvidia-installer), enhanced with a detailed, confusion-proof SSD selector):
+Everything lives in a single self-contained script (`steamos-nvidia-installer.sh`). Clone the repo:
 
 ```bash
-git clone https://github.com/Miustone/steamos-nvidia-installer.git
-cd steamos-nvidia-installer
+git clone https://github.com/28allday/steamos-nvidia-installer.git
+cd steamos-nvidia-installe
 ```
 
-Or download just the one script:
+Or download just the script directly (all features included — no companion files required):
 
 ```bash
-curl -O https://raw.githubusercontent.com/Miustone/steamos-nvidia-installer/main/steamos-nvidia-installer.sh
+curl -O https://raw.githubusercontent.com/28allday/steamos-nvidia-installer/main/steamos-nvidia-installer.sh
 chmod +x steamos-nvidia-installer.sh
 ```
+
+See [CHANGELOG.md](CHANGELOG.md) for recent changes.
 
 ## Step 1 — Run the interactive wizard (fully automated!)
 
@@ -161,14 +163,14 @@ the update is cancelled and the machine keeps booting the current working
 system — it fails safe.
 
 As a second safety net, a small service checks at every shutdown: if the
-next boot would switch to an OS version that doesn't have the driver
+next boot would switch to an OS version that doesn't have the drive
 (an update that went around the rebuild, say), it cancels the switch and
 the machine boots the current working system again.
 
 To move to a **different driver** later, rebuild the USB image (each run
 re-resolves the driver — latest by default, or whatever `--driver` names)
 and reinstall using the **Upgrade** icon. The installed system stays on the
-driver it was built with until you do; updates never drift it to another
+driver it was built with until you do; updates never drift it to anothe
 version.
 
 Alternative update modes at build time:
@@ -181,7 +183,7 @@ Alternative update modes at build time:
 
 ## 8 GiB rootfs-A/B (enabled by default)
 
-Valve ships rootfs-A/B at 5 GiB, which frequently hits "no space left on device" during NVIDIA driver or SteamOS updates. This fork enables **8 GiB (8192 MiB) rootfs-A/B by default** (customizable via `--target-root-mib SIZE`, or opt out with `--stock-rootfs`):
+Valve ships rootfs-A/B at 5 GiB, which frequently hits "no space left on device" during NVIDIA driver or SteamOS updates. `steamos-nvidia-installer.sh` enables **8 GiB (8192 MiB) rootfs-A/B by default** (customizable via `--target-root-mib SIZE`, or opt out with `--stock-rootfs`):
 
 - **Fresh install** — "Install SteamOS (NVIDIA) to Hard Drive" creates rootfs-A and rootfs-B at 8 GiB cleanly from the start (costs only 6 GiB total extra space; no data relocation involved), and self-healing updates automatically keep the btrfs filesystem expanded to fill all 8 GiB on every future SteamOS update.
 - **Upgrade an existing 5 GiB install** — "Upgrade SteamOS (NVIDIA) — keeps games & data" prompts a dialog asking whether to grow rootfs-A/B in place (**Grow now** vs **Skip**). Note: growing an *already existing* 5 GiB install in place moves `/home` data on disk (checksum-verified, resumable, still considered experimental — back up important data before choosing **Grow now**, or click **Skip** to keep existing sizes). On systems already installed at 8 GiB, nothing is moved.
@@ -243,7 +245,7 @@ the USB with the current script and reinstall with the **Upgrade** icon
 (keeps your games); updates from Steam are covered again from then on.
 
 **pacman signature errors during the build** — rerun with
-`--skip-sigcheck` (packages come from Valve's and Arch's own servers over
+`--skip-sigcheck` (packages come from Valve's and Arch's own servers ove
 HTTPS).
 
 **Hybrid graphics laptops (iGPU + RTX)** — desktops with only an RTX card
@@ -280,7 +282,7 @@ the [full write-up and persistent fix](docs/mangohud-32bit-crash-fix.md).
 
 ## Security note
 
-The installed system ships a passwordless-sudo drop-in for the `deck` user
+The installed system ships a passwordless-sudo drop-in for the `deck` use
 (the desktop installer needs it). Once you've set a password
 (`passwd` in Desktop Mode), remove it:
 
@@ -288,7 +290,7 @@ The installed system ships a passwordless-sudo drop-in for the `deck` user
 sudo rm /etc/sudoers.d/zz-deck-nopasswd
 ```
 
-## Disclaimer
+## Disclaime
 
 Not affiliated with, authorised by, or endorsed by Valve or NVIDIA. SteamOS
 is Valve's; the NVIDIA driver is NVIDIA's. This is an independent hobby
